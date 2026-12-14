@@ -127,7 +127,7 @@ class epednn_class:
 
         Sets
         ----
-        betat : float
+        betat : ndarray, shape (1,)
             Toroidal beta, volavgP / (B_t^2 / 2 mu0).
         betan : ndarray, shape (1,)
             Normalized beta.
@@ -220,7 +220,6 @@ class epednn_class:
             self.betan = self.betan * betan_scale
         print(f'betan: {self.betan}')
 
-        # a, r (m); bt (T); ip (MA); m = 2.0 (D) or 2.5 (D-T); neped (1e19 m^-3)
         inputs = {
             "a": float(self.a),           # Minor radius (m)
             "betan": float(self.betan[0]),       # Normalized beta

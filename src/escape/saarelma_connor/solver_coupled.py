@@ -1,7 +1,5 @@
 """Non-dimensional scipy solver for the coupled three-equation
 (n_e, n_FC, n_CX) Saarelma-Connor pedestal model.
-
-Full documentation: docs/solver_3d_documentation.tex.
 """
 
 import warnings
@@ -13,23 +11,25 @@ from scipy.interpolate import interp1d
 from escape.saarelma_connor import bc_ig_helpers as bcig
 
 
-# Conversion constant (eV -> J)
+# eV -> J
 _EV2J = 1.60218e-19
 
 
 class CoupledSolverMixin:
-    """Mixin adding the non-dimensional coupled three-equation solver to
-    saarelma_connor. SI results go on x_sol/ne_sol/nFC_sol/nCX_sol and non-dim
-    ones on hat_*_sol.
+    """Mixin adding the coupled three-equation solver (solve_coupled) to
+    saarelma_connor.
     """
 
-    # ------------------------------------------------------------------
-    # Reference scales
-    # ------------------------------------------------------------------
-
     def _set_nondim_scales(self, verbose=False):
-        """Compute and cache the reference scales L, n0, T0, S0 and the derived
-        tau, [V]_0, [D]_0 (App. A.8).
+        """Set the non-dimensional reference scales.
+
+        L = |x_inner|, n0 = ne_x0, T0 = (T_e + T_i)(0) (J), S0 = S_i(0), and
+        the derived tau = 1/(n0 S0), [V]_0 = L/tau, [D]_0 = L^2/tau.
+
+        Sets
+        ----
+        _L_nd, _n0_nd, _T0_nd, _S0_nd, _tau_nd, _V0_nd, _D0_nd,
+        _ETG_scale_nd (= n0 [D]_0), _KBMB_scale_nd (= L^3 S0 / T0).
         """
         if not hasattr(self, "x_inner") or self.x_inner is None:
             raise RuntimeError(
@@ -42,15 +42,11 @@ class CoupledSolverMixin:
         self._L_nd  = float(abs(self.x_inner))
         self._n0_nd = float(self.ne_x0)
 
-        # Te + Ti at separatrix.  T_e_pres / T_i_pres are stored in eV
-        # (cf. solver.py L196--L200), and the separatrix is index -1
-        # because x_init = r_psi - r_psi[-1] (cf. solver.py L781).
+        # Separatrix is index -1 of the psi_N_pres arrays
         T_e0_eV = float(self.T_e_pres[-1])
         T_i0_eV = float(self.T_i_pres[-1])
         self._T0_nd = (T_e0_eV + T_i0_eV) * _EV2J  # in J
 
-        # S_i at separatrix on the pressure grid (built in
-        # setup_solver_grids -> S_i_pres on psi_N_pres, last index = sep.)
         S0 = float(self.S_i_pres[-1])
         if not np.isfinite(S0) or S0 <= 0.0:
             raise RuntimeError(
@@ -59,15 +55,10 @@ class CoupledSolverMixin:
             )
         self._S0_nd = S0
 
-        # Derived scales
         self._tau_nd = 1.0 / (self._n0_nd * self._S0_nd)
         self._V0_nd  = self._L_nd / self._tau_nd
         self._D0_nd  = (self._L_nd ** 2) / self._tau_nd
 
-        # Pre-compute scales that show up repeatedly inside the residuals
-        # (purely for readability of the rest of the class):
-        #     ETG_scale = L^2 * n0^2 * S0   (= n0 * [D]_0)
-        #     KBMB_scale = L^3 * S0 / T0    (= [B_KBM])
         self._ETG_scale_nd  = (self._L_nd ** 2) * (self._n0_nd ** 2) * self._S0_nd
         self._KBMB_scale_nd = (self._L_nd ** 3) * self._S0_nd / self._T0_nd
 
@@ -83,10 +74,6 @@ class CoupledSolverMixin:
                 f"  [D]_0  = {self._D0_nd:.4e} m^2/s"
             )
 
-    # ------------------------------------------------------------------
-    # SI <-> non-dim helpers
-    # ------------------------------------------------------------------
-
     def _to_hat_x(self, x_si):
         """Map an SI x array (m) onto hat_x = x / L."""
         return np.asarray(x_si) / self._L_nd
@@ -95,16 +82,31 @@ class CoupledSolverMixin:
         """Map hat_x back to SI x = L * hat_x."""
         return np.asarray(hat_x) * self._L_nd
 
-    # ------------------------------------------------------------------
-    # Pressure / KBM coefficients in non-dim units
-    # ------------------------------------------------------------------
-
     def calc_pressure_quantities_nondim(self, hat_n_e, gate_mode,
                                         hat_x_dofs):
-        """Compute the Connor-Hastie alpha in SI from ``hat_n_e`` on the
-        hat-x grid ``hat_x_dofs`` and apply the whole-grid KBM gate
-        (``gate_mode`` 'average' or 'steep_grad').  Stores the dimensionless
-        _hat_A_KBM, _hat_B_KBM, _hat_D_KBM and the gate diagnostics.
+        """KBM diffusivity from the pedestal-averaged Connor-Hastie alpha (Saarelma et al. 2023 Eqs. 24-25).
+
+        The whole grid is gated on alpha_bar > alpha_crit, with
+        D_KBM = (alpha_bar - alpha_crit) C_KBM c_s rho_s^2 / a. 'average'
+        averages alpha over the whole grid; 'steep_grad' over
+        [psin* - (1 - psin*), 1], psin* the steepest pressure gradient in
+        0.85 <= psin <= 1.
+
+        Parameters
+        ----------
+        hat_n_e : array
+            n_e / n0 on ``hat_x_dofs``.
+        gate_mode : {'average', 'steep_grad'}
+            Averaging window of alpha.
+        hat_x_dofs : array
+            x / L grid; need not be sorted.
+
+        Sets
+        ----
+        _hat_D_KBM, D_KBM_si (m^2/s), _hat_A_KBM, _hat_B_KBM (diagnostics),
+        alpha_bar_ped, alpha_frac_above, alpha_local_ped, kbm_gate_on,
+        psin_star ('steep_grad'), T_e_xdofs, G_KBM, alpha_nodp, pres, all in
+        the order of ``hat_x_dofs``.
         """
         hat_x_dofs = np.asarray(hat_x_dofs, dtype=float)
         sort_idx = np.argsort(hat_x_dofs)
@@ -112,23 +114,20 @@ class CoupledSolverMixin:
         hat_x = hat_x_dofs[sort_idx]
         hat_n_e_sorted = np.asarray(hat_n_e)[sort_idx]
 
-        # Reconstruct SI quantities on the sorted hat-x grid for the
-        # alpha calculation.
-        x_si = self._from_hat_x(hat_x)              # m
-        n_e_sorted = hat_n_e_sorted * self._n0_nd   # m^-3
-        T_e_eV = np.interp(x_si, self.x_init, self.T_e_pres)        # eV
-        T_i_eV = np.interp(x_si, self.x_init, self.T_i_pres)        # eV
-        self.T_e_xdofs = T_e_eV                                     # diagnostic
+        x_si = self._from_hat_x(hat_x) # m
+        n_e_sorted = hat_n_e_sorted * self._n0_nd # m^-3
+        T_e_eV = np.interp(x_si, self.x_init, self.T_e_pres) # eV
+        T_i_eV = np.interp(x_si, self.x_init, self.T_i_pres) # eV
+        self.T_e_xdofs = T_e_eV
         G_KBM_grid = self.C_KBM * (self.c_s * self.rho_s ** 2) / self.a
-        G_KBM = np.interp(x_si, self.x_init, G_KBM_grid)            # m^2/s
+        G_KBM = np.interp(x_si, self.x_init, G_KBM_grid) # m^2/s
         alpha_nodp = np.interp(x_si, self.x_init, self._alpha_nodp_xinit)
 
-        # Connor-Hastie alpha = alpha_nodp * dp/dx (SI)
-        _pres = n_e_sorted * (T_e_eV + T_i_eV) * _EV2J # Pa, neglecting neutral pressures and assuming quasi-neutral plasma
-        dpdx = np.gradient(_pres, x_si)                # Pa/m
-        _alpha = alpha_nodp * dpdx                     # dimensionless
+        # alpha = alpha_nodp dp/dx; quasi-neutral, neutral pressure neglected
+        _pres = n_e_sorted * (T_e_eV + T_i_eV) * _EV2J
+        dpdx = np.gradient(_pres, x_si)
+        _alpha = alpha_nodp * dpdx
 
-        # Resolve the gate mode
         gate_mode = str(gate_mode).lower()
         if gate_mode not in ("average", "steep_grad"):
             raise ValueError(
@@ -150,8 +149,7 @@ class CoupledSolverMixin:
             psin_star = float(psin[i_star])
             psin_lo = psin_star - (1.0 - psin_star)
             window = (psin >= psin_lo) & (psin <= 1.0)
-            # The grid starts at psin(x_inner); warn if that clips either
-            # the psin* search or the averaging window.
+            # Warn if the grid's inner edge clips the search or the window
             psin_min = float(psin.min())
             if psin_min > 0.85:
                 warnings.warn(
@@ -175,7 +173,7 @@ class CoupledSolverMixin:
         self.alpha_frac_above = float(np.mean(_alpha > self.alpha_crit))
         self.alpha_local_ped = _alpha[unsort_idx]
 
-        # Saarelma et al. (2023) Eqs. 24--25: whole-grid gate on alpha_bar,
+        # Saarelma et al. 2023 Eqs. 24-25: whole-grid gate on alpha_bar,
         # diffusivity locked to (alpha_bar - alpha_crit).  'steep_grad'
         # differs only in the window alpha_bar averages over.
         gate = alpha_bar > self.alpha_crit
@@ -185,7 +183,7 @@ class CoupledSolverMixin:
         A_KBM_si = np.where(gate, -G_KBM * self.alpha_crit, 0.0)
         B_KBM_si = np.where(gate, G_KBM * alpha_nodp, 0.0)
 
-        # Rescale to hat units (App. A.8 Eqs. (eq:hat-A-KBM), (eq:hat-B-KBM)):
+        # Rescale to non-dimensional units:
         #   hat_A = A / [D]_0
         #   hat_B = B * T0 / (L^3 * S0) = B / KBMB_scale
         #   hat_D_KBM = D_KBM / [D]_0
@@ -198,18 +196,18 @@ class CoupledSolverMixin:
         self._hat_B_KBM = hat_B_KBM_sorted[unsort_idx]
         self._hat_D_KBM = hat_D_KBM_sorted[unsort_idx]
 
-        # Diagnostics in the order of hat_x_dofs
         self.G_KBM = G_KBM[unsort_idx]
         self.alpha_nodp = alpha_nodp[unsort_idx]
         self.pres = _pres[unsort_idx]
 
-    # ------------------------------------------------------------------
-    # Solver (solve_bvp / solve_ivp)
-    # ------------------------------------------------------------------
-
     def _scipy_coefficients_nondim(self):
-        """Linear interpolants (callables of hat_x) of the frozen non-dim
-        coefficients for the scipy path.
+        """Non-dimensional coefficients as linear interpolants of hat_x.
+
+        Returns
+        -------
+        dict
+            Callables 'g', 'Si', 'Scx', 'Vcx', 'fFC', 'fCX', 'D_NEO', 'C_ETG'
+            of hat_x, and the scalar 'VFC'.
         """
         def _mk(arr, scale=1.0):
             f = interp1d(self.x_init, np.asarray(arr, dtype=float) * scale,
@@ -255,19 +253,56 @@ class CoupledSolverMixin:
                       reuse_setup=True,
                       ne_floor=1e-8,
                       verbose=None):
-        """scipy solver for the coupled model, with state
-        Y = [hat_n_e, Phi, U, W] and a Picard loop on D_KBM.
-        ``picard_relax`` is a float or a per-iteration schedule
-        ``[(it_start, relax), ...]`` (see bc_ig_helpers.check_picard_relax).
-        ``ne_grad_bc_loc="inner"`` is a BVP solved by ``solve_bvp``
-        collocation (``bvp_tol``, ``bvp_max_nodes``); ``"outer"`` puts all
-        four conditions at the separatrix, so it is an IVP integrated inward
-        with ``solve_ivp`` (``ivp_method``, ``ivp_rtol``, ``ivp_atol``).
-        Details are in docs/solver_3d_documentation.tex; returns the common
-        result dict in SI.
+        """Solve the coupled (n_e, n_FC, n_CX) model in non-dimensional form.
+
+        The unknowns are Y = [N, Phi, U, W]: N = n_e/n0, the flux
+        Phi = f dN/dx with conductance f = g (D_NEO + D_KBM) + g C_ETG / N,
+        U = f_FC g n_FC/n0 and W = V_CX f_CX g n_CX/n0. D_KBM is frozen per
+        Picard iteration and refreshed from the new n_e until the relative
+        n_e change is below ``picard_rtol`` and the KBM gate is unchanged.
+
+        Parameters
+        ----------
+        x_res : int
+            Number of grid points on [x_inner, 0].
+        free_params : dict or None
+            Passed to apply_free_params (needs ncx_x0_ratio too).
+        ne_inner_bc : str
+            Must be "neumann" (legacy argument).
+        ne_grad_bc_loc : {"inner", "outer"}
+            "inner" is a BVP (solve_bvp: ``bvp_tol``, ``bvp_max_nodes``);
+            "outer" puts all conditions at the separatrix and integrates
+            inward (solve_ivp: ``ivp_method``, ``ivp_rtol``, ``ivp_atol``).
+        ne_inner, dne_method, dne_dx_bc, tau_par
+            n_e boundary inputs, see bc_ig_helpers.resolve_ne_bcs.
+        initial_guess, tanh_center, x_pwg
+            n_e initial guess, see bc_ig_helpers.build_ne_initial_guess.
+        nFC_ic, nCX_ic : str
+            Neutral initial guesses, see bc_ig_helpers.build_neutral_initial_guess.
+        picard_gate_mode : {'average', 'steep_grad'}
+            KBM gate window, see calc_pressure_quantities_nondim.
+        picard_max_it, picard_rtol : int, float
+            Picard iteration limit and tolerance.
+        picard_relax : float or list
+            Relaxation of D_KBM, see bc_ig_helpers.check_picard_relax.
+        reuse_setup : bool
+            False rebuilds the coefficient grids.
+        ne_floor : float
+            Floor on N where it appears in a denominator.
+        verbose : bool or None
+            None uses ``self.verbose``.
+
+        Returns
+        -------
+        dict
+            The common result dict (see _build_result_dict), in SI.
+
+        Raises
+        ------
+        RuntimeError
+            If a solve fails or the Picard loop does not converge.
         """
-        # Fresh grid cache on every call: the grids, form factors and C_ETG
-        # are always rebuilt for the coupled model.
+        # Grids, form factors and C_ETG are always rebuilt
         self._grid_cache = {}
 
         v = self.verbose if verbose is None else bool(verbose)
@@ -284,16 +319,14 @@ class CoupledSolverMixin:
             )
         relax_at, picard_relax = bcig.check_picard_relax(picard_relax)
 
-        # Equilibrium / kinetic / ETG setup.
-        # apply_free_params() first: construct_C_ETG() consumes De_chie_etg,
-        # and the Picard gate below consumes alpha_crit / C_KBM.
+        # Free parameters first: construct_C_ETG uses De_chie_etg
         self.apply_free_params(free_params, model="coupled")
         self._ensure_coefficient_grids(x_res, force=force_setup)
         self.construct_C_ETG()
 
         self.x_inner = np.interp(self.psi_N_inner_boundary, self.psi_N_pres, self.x_init)
 
-        # Only the two conditions belonging to ne_grad_bc_loc are looked up.
+        # Only the condition belonging to ne_grad_bc_loc and ne_x0 are looked up.
         nebcs = bcig.resolve_ne_bcs(
             self, ne_grad_bc_loc,
             dne_method=dne_method,
@@ -306,21 +339,19 @@ class CoupledSolverMixin:
         self._set_nondim_scales(verbose=v)
         L, n0 = self._L_nd, self._n0_nd
 
-        # Non-dim BC values
-        # hat_dne_dx_bc is the single Neumann value; ne_grad_bc_loc says
-        # which end of the domain it is imposed at.
-        hat_ne_x0     = nebcs.ne_outer / n0        # = 1 by construction
+        # Non-dim separatrix values
+        hat_ne_x0     = nebcs.ne_outer / n0
         hat_nFC_x0    = self.nFC_x0 / n0
         hat_nCX_x0    = self.nCX_x0 / n0
 
-        # Collocation grid (ascending, hat_x in [-1, 0]) and coefficients.
+        # Grid hat_x in [-1, 0]
         hat_x = np.linspace(-1.0, 0.0, int(x_res))
         x_si = self._from_hat_x(hat_x)
         c = self._scipy_coefficients_nondim()
         VFC = c['VFC']
         ne_floor = float(ne_floor)
 
-        # ---- Initial guess ------------------------------------------------
+        # ---- Initial guess
         ne_init = bcig.build_ne_initial_guess(
             self, x_si, initial_guess, nebcs,
             tanh_center=tanh_center,
@@ -329,14 +360,12 @@ class CoupledSolverMixin:
         self.ne_init = ne_init
         N_g = np.clip(ne_init / n0, ne_floor, None)
 
-        # KBM diffusivity frozen from the initial guess (Saarelma Eq. 25).
+        # D_KBM from the initial guess
         self.calc_pressure_quantities_nondim(N_g, gate_mode=picard_gate_mode,
                                              hat_x_dofs=hat_x)
         hat_D_KBM = self._hat_D_KBM.copy()
 
-        # dne_method="Saarelma2023" takes D_SOL from this initial-guess
-        # D_KBM, so that Neumann value is frozen for the whole solve (not
-        # refreshed by the Picard loop).
+        # "Saarelma2023" Neumann value fixed for the whole solve
         bcig.resolve_saarelma2023_neumann(self, nebcs, x_si, self.D_KBM_si)
         hat_dne_dx_bc = L * nebcs.dne_dx / n0
 
@@ -346,12 +375,11 @@ class CoupledSolverMixin:
             print(f"[nondim scipy] hat_nCX(0)       = {hat_nCX_x0:.3e}")
 
         def conductance(hat_x_q, N_q, D_KBM_q):
-            """hat_f = hat_g (hat_D_NEO + hat_D_KBM) + hat_g hat_C_ETG / N."""
+            """Non-dim conductance hat_f = g (D_NEO + D_KBM) + g C_ETG / N."""
             g_q = c['g'](hat_x_q)
             return g_q * (c['D_NEO'](hat_x_q) + D_KBM_q) + g_q * c['C_ETG'](hat_x_q) / N_q
 
-        # Neutral seeds from the shared helper, converted to the flux
-        # variables U = f_FC hat_g hat_n_FC, W = hat_V_CX f_CX hat_g hat_n_CX.
+        # Neutral guesses, converted to U and W
         nFC_init, nCX_init = bcig.build_neutral_initial_guess(
             self, x_si, ne_init, nFC_ic=nFC_ic, nCX_ic=nCX_ic,
         )
@@ -365,9 +393,7 @@ class CoupledSolverMixin:
         Phi_g = conductance(hat_x, N_g, hat_D_KBM) * np.gradient(N_g, hat_x)
         Y_guess = np.vstack([N_g, Phi_g, U_g, W_g])
 
-        # ---- Residuals ----------------------------------------------------
-        # D_KBM is frozen per Picard iteration, so it enters the ODE through
-        # an interpolant rebuilt each time round the loop.
+        # ---- ODE and boundary conditions (D_KBM_x is rebuilt each Picard iteration)
         D_KBM_x = interp1d(hat_x, hat_D_KBM, kind='linear',
                            bounds_error=False, fill_value='extrapolate')
 
@@ -387,15 +413,14 @@ class CoupledSolverMixin:
                 N * (Si_q * nCX - 0.5 * Scx_q * nFC),
             ])
 
-        # Separatrix (hat_x = 0) conversions between density and flux.
+        # Separatrix values of U and W
         g0, fFC0, fCX0, Vcx0 = (float(c['g'](0.0)), float(c['fFC'](0.0)),
                                 float(c['fCX'](0.0)), float(c['Vcx'](0.0)))
         U_x0 = hat_nFC_x0 * fFC0 * g0
         W_x0 = hat_nCX_x0 * Vcx0 * fCX0 * g0
 
         def bc(Ya, Yb):
-            # "inner" pathway only.  Yb is the separatrix (hat_x = 0), Ya the
-            # inner boundary (-1).
+            # "inner" pathway: Ya at hat_x = -1, Yb at the separatrix
             fin = conductance(-1.0, max(Ya[0], ne_floor), float(D_KBM_x(-1.0)))
             return np.array([
                 Yb[0] - hat_ne_x0,              # n_e(0)   = ne_x0
@@ -405,11 +430,8 @@ class CoupledSolverMixin:
             ])
 
         def _solve(Y_start):
-            """Inner Neumann: BVP via solve_bvp.  Outer: all four conditions
-            at the separatrix, n_e'(0) entering as
-            Phi(0) = hat_f(0, n_e(0)) * hat_dne_dx_bc, so integrate the IVP
-            inward from hat_x = 0 with solve_ivp.
-            """
+            """One solve: solve_bvp ("inner") or, for "outer", an IVP from the
+            separatrix with Phi(0) = hat_f(0) hat_dne_dx_bc."""
             if ne_grad_bc_loc == "inner":
                 return solve_bvp(ode, bc, hat_x, Y_start,
                                  tol=bvp_tol, max_nodes=int(bvp_max_nodes),
@@ -421,7 +443,7 @@ class CoupledSolverMixin:
                 rtol=ivp_rtol, atol=ivp_atol,
             )
 
-        # ---- Picard loop on the frozen KBM diffusivity --------------------
+        # ---- Picard loop on D_KBM
         picard_history = []
         picard_converged = False
         n_picard = 0
@@ -450,7 +472,7 @@ class CoupledSolverMixin:
                       / max(np.max(np.abs(N_new)), 1e-300))
             x_prev, Y_prev = sol.x, sol.y
 
-            # Refreeze the gate / diffusivity from the new profile.
+            # New D_KBM from the new profile, relaxed
             self.calc_pressure_quantities_nondim(
                 np.clip(N_new, ne_floor, None), gate_mode=picard_gate_mode,
                 hat_x_dofs=hat_x,
@@ -501,7 +523,7 @@ class CoupledSolverMixin:
                 "picard_relax < 1."
             )
 
-        # ---- Recover the densities and store, SI + hat --------------------
+        # ---- Store the solution (SI and non-dim)
         hat_x_sol = sol.x
         N_sol, Phi_sol, U_sol, W_sol = sol.y
         g_s, fFC_s, fCX_s = (c['g'](hat_x_sol), c['fFC'](hat_x_sol),

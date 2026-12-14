@@ -11,29 +11,47 @@ from escape.ESCAPE.ESCAPE_state import ESCAPE_state
 
 
 class SaarelmaConnorBase:
-    """
-
-    Description
-    ----------
-    Creates instance of a tokamak pedestal configuration that the Saarelma-Connor (S. Saarelma et al 2024 Nucl. Fusion 64 076025) model can be applied to
-
-    Uses COCOS 7 coordinate convention (same as TokaMaker) as defined by https://crppwww.epfl.ch/~sauter/cocos/Sauter_COCOS_Tokamak_Coordinate_Conventions.pdf
-
+    """Setup, helpers and solver dispatch of the Saarelma-Connor pedestal
+    model (S. Saarelma et al 2024 Nucl. Fusion 64 076025), mixed into the
+    ESCAPE state. Uses the COCOS 7 convention (as TokaMaker).
     """
     def init_saarelmaconnor(
         self,
         params,
     ):
+        """Prepare the Saarelma-Connor coefficients from the current state profiles.
 
-        psi_N_inner_boundary = params['psi_N_inner_boundary'] # normalized poloidal flux at the inner boundary (boundary condition); overridden by find_inner_boundary if nFC_threshold or nCX_threshold is set
-        nFC_threshold = params['nFC_threshold'] # fraction of nFC at the separatrix below which the inner boundary is placed (None to disable)
-        nCX_threshold = params['nCX_threshold'] # fraction of nCX at the separatrix below which the inner boundary is placed (None to disable)
-        initial_guess = params['initial_guess'] # initial guess for the electron density profile
-        x_method = params['x_method'] # method to use for the cross-section rates, currently supporting: 'adas', 'radas'
+        Computes thermal and neutral speeds, atomic rates, c_s, rho_s, D_NEO
+        and the ETG factor D_ETG_x, interpolates the profiles onto psi_N_pres,
+        and builds the solver grids (setup_solver_grids).
+
+        Parameters
+        ----------
+        params : dict
+            ``psi_N_inner_boundary`` (fixed inner boundary, or None to place it
+            from ``nFC_threshold`` / ``nCX_threshold``, both then required),
+            ``initial_guess`` (n_e guess, see build_ne_initial_guess) and
+            ``x_method`` ('adas' or 'radas' rates).
+
+        Sets
+        ----
+        initial_guess, psi_N_inner_boundary, nFC_threshold, nCX_threshold,
+        V_th_i and V_cx (on psi_Ti_eval), V_th_e (on psi_Te_eval) and V_FC
+        (m/s); S_i, S_cx (on psi_Te_eval);
+        c_s (m/s) and rho_s (m) on psi_N_pres; T_e_pres, T_i_pres (eV),
+        n_e_pres, n_i_pres (m^-3); D_ETG_x; D_NEO (m^2/s); and the
+        setup_solver_grids attributes.
+        """
+
+        psi_N_inner_boundary = params['psi_N_inner_boundary']
+        nFC_threshold = params['nFC_threshold']
+        nCX_threshold = params['nCX_threshold']
+        initial_guess = params['initial_guess']
+        x_method = params['x_method']
 
         self.initial_guess = initial_guess
 
-        # Inner boundary handling
+        # Inner boundary
         if psi_N_inner_boundary is not None:
             self.psi_N_inner_boundary = float(psi_N_inner_boundary)
             self.nFC_threshold = None
@@ -48,17 +66,18 @@ class SaarelmaConnorBase:
             else:
                 raise NotImplementedError("nCX_threshold must be specified")
 
-        # Calculate velocities
-        self.V_th_i = np.sqrt(2*self.k_B*self.T_i_K/(self.M_i*self.M_eff)) # m/s, per psi_N_eval for Ti
-        self.V_th_e = np.sqrt(2*self.k_B*self.T_e_K/self.M_e) # m/s, per psi_N_eval for Te
-        self.V_FC = np.sqrt(8*self.E_FC/((np.pi**2) * self.M_i*self.M_eff)) # m/s
-        self.V_cx = np.sqrt(2*self.k_B*self.T_i_K/(np.pi * self.M_i*self.M_eff)) # m/s, per psi_N_eval for Ti
+        # Speeds (m/s), currently not on pres grid
+        self.V_th_i = np.sqrt(2*self.k_B*self.T_i_K/(self.M_i*self.M_eff))
+        self.V_th_e = np.sqrt(2*self.k_B*self.T_e_K/self.M_e)
+        self.V_FC = np.sqrt(8*self.E_FC/((np.pi**2) * self.M_i*self.M_eff))
+        self.V_cx = np.sqrt(2*self.k_B*self.T_i_K/(np.pi * self.M_i*self.M_eff))
 
-        # Load in cross-section rates, which are only a function of temperature if we use an average density (predictive models could provide a guess density)
         self.cross_section_rates(species=self.species,x_method=x_method)
 
-        # Setup for diffusion coefficient that does not include free parameters and n_e
-        self.c_s = (self.e_i * self.T_e * 1e3 / (self.M_i * self.M_eff)) ** 0.5 # m/s, cs = (e*T_e/mD)^1/2, T_e in keV -> eV via 1e3, as defined in W. Guttenfelder et al 2021 Nucl. Fusion 61 056005
+        # c_s = (e T_e / m_i)^1/2 (W. Guttenfelder et al 2021 Nucl. Fusion 61
+        # 056005); rho_s without the sqrt(2) velocity prefactor, to match
+        # Saarelma et al. 2023, flux-surface averaged and NaNs interpolated over
+        self.c_s = (self.e_i * self.T_e * 1e3 / (self.M_i * self.M_eff)) ** 0.5
         V_th_i_rz = self.psi_rz_expand(self.V_th_i, psi_N_A='T_i')
         self.rho_s = V_th_i_rz*self.M_i*self.M_eff / (self.e_i * self.B) # m, known on each RZ grid point
         self.rho_s = self.rho_s * (1/np.sqrt(2)) # remove velocity prefactor to match Saarelma et al. 2023 implementation
@@ -66,7 +85,7 @@ class SaarelmaConnorBase:
         valid = ~np.isnan(self.rho_s)
         self.rho_s = interp1d(self.psi_Te_eval[valid], self.rho_s[valid], kind='linear',bounds_error=False, fill_value='extrapolate')(self.psi_Te_eval) # removes nan values from rho_s
 
-        # Interpolate quantities onto the pressure psi_N grid
+        # Onto the psi_N_pres grid
         T_e_pres = interp1d(self.psi_Te_eval, self.T_e, kind='linear',bounds_error=False, fill_value='extrapolate')(self.psi_N_pres)
         self.T_e_pres = T_e_pres * (1e3) # eV, on psi_N_pres grid
         self.T_i_pres = interp1d(self.psi_Ti_eval, self.T_i, kind='linear',bounds_error=False, fill_value='extrapolate')(self.psi_N_pres) * (1e3)  # eV
@@ -83,7 +102,21 @@ class SaarelmaConnorBase:
 
 
     def calc_pressure_quantities_sc(self,n_e,x):
-        """Calculate the pressure, alpha, and D_KBM on the psi_N_pres grid."""
+        """Local KBM diffusivity on psi_N_pres from the local Connor-Hastie alpha.
+
+        Parameters
+        ----------
+        n_e : array
+            Electron density (m^-3) on ``x``.
+        x : array
+            Abscissa of ``n_e``; it is evaluated at the psi_N_pres values.
+
+        Sets
+        ----
+        _D_KBM : ndarray
+            C_KBM (alpha - alpha_crit) c_s rho_s^2 / a where alpha > alpha_crit,
+            else 0 (m^2/s).
+        """
         n_e = interp1d(x, n_e, kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_pres)
         _pres = n_e * self.T_e_pres * 1.60218e-19 # Pa
         _alpha = (
@@ -103,45 +136,36 @@ class SaarelmaConnorBase:
                            ncx_x0_ratio=None,
                            ne_inner=None, dne_dx_inner=None, ne_x0=None,
                            clear_solution=False):
-        """Update free parameters.
+        """Update the free parameters and related settings; None keeps a value.
 
-        Call this instead of constructing a new instance when the MHD equilibrium
-        is fixed.
+        Also clears the solver-grid cache.
 
         Parameters
         ----------
         alpha_crit : float
+            Critical Connor-Hastie alpha of the KBM gate.
         C_KBM : float
+            KBM diffusivity coefficient.
         De_chie_etg : float
+            ETG D_e / chi_e ratio.
         nFC_x0 : float
-        nFC_threshold : float or None, optional
-            Override the FC-neutral threshold used by find_inner_boundary.
-            If omitted, keeps the value from construction.
-        nCX_threshold : float or None, optional
-            Override the CX-neutral threshold used by find_inner_boundary.
-            If omitted, keeps the value from construction.
-        psi_N_inner_boundary : float, optional
-            If given, the inner boundary is placed at this psi_N value directly
-            and the adaptive threshold-based logic is disabled (both thresholds
-            forced to None for this run).
-        ncx_x0_ratio : float, optional
-            Override the ratio of nCX at the separatrix to nFC at the separatrix (used in coupled solver).
-            If omitted, keeps the value from construction.
-        ne_inner : float, optional
-            Override the electron density at the inner boundary.
-            If omitted, keeps the value from construction.
-        dne_dx_inner : float, optional
-            Override the derivative of the electron density at the inner boundary.
-            If omitted, keeps the value from construction.
-        ne_x0 : float, optional
-            Override the electron density at the outer boundary.
-            If omitted, keeps the value from construction.
-        clear_solution : bool, default True
-            If True, drop cached BVP solution attributes from a previous
-            :meth:`solve` call.  Set False inside the Picard loop.
+            Separatrix Franck-Condon neutral density (m^-3).
+        nFC_threshold, nCX_threshold : float or None
+            Neutral thresholds for find_inner_boundary.
+        psi_N_inner_boundary : float or None
+            Fixed inner boundary; if given, both thresholds are set to None.
+        ncx_x0_ratio : float or None
+            nCX_x0 / nFC_x0 (coupled model); sets nCX_x0.
+        ne_inner : float or None
+            n_e at the inner boundary (m^-3).
+        dne_dx_inner : float or None
+            dn_e/dx at the inner boundary (m^-4).
+        ne_x0 : float or None
+            Separatrix n_e (m^-3).
+        clear_solution : bool
+            If True, delete the solution attributes of a previous solve.
         """
-        
-        # Set/update free parameters alpha_crit, C_KBM, De_chie_etg, nFC_x0, psi_N_inner_boundary
+
         if alpha_crit is not None:
             self.alpha_crit = alpha_crit
         if C_KBM is not None: 
@@ -181,12 +205,10 @@ class SaarelmaConnorBase:
 
 
     def check_free_params(self, model):
-        """Raise if any of the free parameters of ``model`` is unset.
+        """Raise ValueError if a free parameter of ``model`` is unset.
 
-        The model is undefined without all of its free parameters; catching
-        it here gives a readable error instead of a ``None`` propagating into
-        ``construct_C_ETG`` or the KBM gate.  The coupled model needs one more
-        parameter (``ncx_x0_ratio``) than the uncoupled one.
+        Both models need alpha_crit, De_chie_etg, C_KBM and nFC_x0; the
+        coupled model also needs ncx_x0_ratio.
 
         Parameters
         ----------
@@ -215,26 +237,15 @@ class SaarelmaConnorBase:
             )
 
     def apply_free_params(self, free_params=None, model=None):
-        """Optionally update the free parameters, then validate them.
-
-        Shared by every solver entry point so that ``free_params`` means the
-        same thing everywhere.  Going through :meth:`update_free_params`
-        (rather than assigning the attributes directly) is what keeps the
-        derived quantities -- ``nCX_x0``, the inner-boundary thresholds, the
-        cached solver grids -- consistent with the new values.
+        """Apply ``free_params`` through update_free_params, then check_free_params.
 
         Parameters
         ----------
         free_params : dict or None
-            Any subset of ``{'alpha_crit', 'C_KBM', 'De_chie_etg',
-            'nFC_x0'}``; omitted entries keep their current value.  Any
-            further keyword accepted by :meth:`update_free_params` (e.g.
-            ``psi_N_inner_boundary``, ``ne_x0``) may be included and is
-            forwarded.  None skips the update and only validates.
+            Any keywords of update_free_params; omitted entries keep their
+            value. None only validates.
         model : {'uncoupled', 'coupled'}
-            Which solver's free-parameter set to validate against; passed
-            straight to :meth:`check_free_params`.  The coupled model additionally
-            requires ``ncx_x0_ratio``.
+            Free-parameter set to validate.
         """
         if free_params is not None:
             fp = dict(free_params)
@@ -250,29 +261,29 @@ class SaarelmaConnorBase:
 
     def inner_boundary_limits(self, outer_threshold=None, safety_margin=0.01,
                               x_res=100, psi_N_default=0.85):
-        """Return (psi_N_inner_limit, psi_N_outer_limit) — the valid range for
-        psi_N_inner_boundary given current parameters (D_ped, nFC_x0).
+        """Valid range of psi_N_inner_boundary for the current parameters.
 
-        The OUTER limit (closest to separatrix, largest psi_N) is determined by
-        the nFC/nCX threshold logic in ``find_inner_boundary``.
-        The INNER limit (deepest in core, smallest psi_N) is found by scanning
-        from the separatrix inward until ``dn_e/dx`` is no longer
-        steeper than ``safety_margin * min(dn_e/dx)``.
+        The outer limit is where find_inner_boundary places the boundary from
+        the neutral thresholds (the state is restored afterwards). The inner
+        limit is the first point, scanning inward from the separatrix, where
+        dn_e/dx >= safety_margin * min(dn_e/dx).
 
         Parameters
         ----------
-        outer_threshold : float, optional
-            Threshold applied to BOTH nFC_threshold and nCX_threshold when
-            computing the outer limit.  Default: keep current thresholds.
-        safety_margin : float, default ``0.01``
-            Fraction of the most negative ``dn_e/dx`` used as the inner
-            slope cutoff (see ``psi_inner_safety_margin`` in scan notebooks).
+        outer_threshold : float or None
+            Used for both nFC_threshold and nCX_threshold; None keeps them.
+        safety_margin : float
+            Fraction of the most negative dn_e/dx used as the inner cutoff.
         x_res : int
-            Unused; ``setup_solver_grids`` builds its grid on ``psi_N_pres``.
-        psi_N_default : float, default ``0.85``
-            Default psi_N value used when no valid inner boundary is found.
+            Unused.
+        psi_N_default : float
+            Inner limit used when no point meets the cutoff.
+
+        Returns
+        -------
+        psi_N_inner, psi_N_outer : float
+            The limits, ordered so that psi_N_inner <= psi_N_outer.
         """
-        # Ensure form-factor / solver-grid setup has been done.
         if not hasattr(self, 'fFC'):
             self.form_factor(type='FC')
         if not hasattr(self, 'fCX'):
@@ -290,8 +301,6 @@ class SaarelmaConnorBase:
             self.nFC_threshold = float(outer_threshold)
             self.nCX_threshold = float(outer_threshold)
 
-        # Start from the default so find_inner_boundary doesn't compound onto
-        # a previously narrowed value.
         self.find_inner_boundary()
         psi_N_outer = float(self.psi_N_inner_boundary)
 
@@ -306,7 +315,7 @@ class SaarelmaConnorBase:
         slope_cut = float(safety_margin) * float(np.min(dne_dx))
         psi_N_inner = None
         for i in range(len(dne_dx)):
-            j = len(dne_dx) - i - 1  # separatrix -> core
+            j = len(dne_dx) - i - 1
             if dne_dx[j] >= slope_cut:
                 psi_N_inner = float(self.psi_N_pres[j])
                 break
@@ -318,23 +327,29 @@ class SaarelmaConnorBase:
                 )
             psi_N_inner = psi_N_default
 
-        # Guarantee monotonic ordering (inner <= outer) even with edge cases.
         if psi_N_inner > psi_N_outer:
             psi_N_inner, psi_N_outer = psi_N_outer, psi_N_inner
 
         return psi_N_inner, psi_N_outer
 
     def cross_section_rates(self,species='D',x_method='radas'):
-        """Calculate ionization and charge-exchange rate coefficients.
+        """Ionization and charge-exchange rate coefficients on psi_Te_eval.
+
+        'adas' evaluates the bundled ADAS tables (D only) at the mean n_e;
+        'radas' evaluates the RADAS ADF11 SCD/CCD tables at the local n_e,
+        averaging the D and T rates for 'D-T'.
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
-        species : string
-            species of ions: 'D' or 'D-T' (D-T averages D and T RADAS rates)
-        x_method : string
-            'radas' (ADF11 from local RADAS dumps) or 'adas' (bundled ADAS files)
+        species : {'D', 'D-T'}
+            Main-ion species.
+        x_method : {'radas', 'adas'}
+            Rate source.
+
+        Sets
+        ----
+        S_i, S_cx : ndarray
+            Ionization and CX rate coefficients (m^3/s) on psi_Te_eval.
         """
 
         if x_method == 'adas':
@@ -346,9 +361,7 @@ class SaarelmaConnorBase:
                 sigma_cx_interp = interp1d(E, sigma_cx_perE, kind='linear',fill_value='extrapolate',bounds_error=False)
                 self.sigma_cx = sigma_cx_interp(0.5 * (self.M_i*self.M_eff) * self.V_cx**2) # m^2, charge-exchange cross-section'''
 
-                # ionization rate coefficient profile: scd_adas(n_e, T_e[eV]) at each psi_Te_eval point.
-                # also including CX rate coefficients from ADAS ADF11 https://open.adas.ac.uk/detail/adf11/ccd96/ccd96_d.dat
-                # n_e is given on psi_ne_eval, so interpolate it onto psi_Te_eval first.
+                # CX rates: ADAS ADF11 https://open.adas.ac.uk/detail/adf11/ccd96/ccd96_d.dat
                 n_e_at_Te = interp1d(self.psi_ne_eval, self.n_e, kind='linear',
                                     bounds_error=False, fill_value='extrapolate')(self.psi_Te_eval)
                 n_e_input = np.mean(n_e_at_Te)
@@ -362,9 +375,8 @@ class SaarelmaConnorBase:
             else:
                 assert False, 'species not supported for x_method=adas (use D)'
         elif x_method == 'radas':
-            # RADAS ADF11 SCD (effective ionisation) and CCD (CX cross-coupling).
-            # Same evaluation pattern as adas: mean ne, rate vs Te profile.
-            # Tables are 2D (ne, Te); ne is fixed at the profile mean.
+            # RADAS ADF11 SCD (effective ionisation) and CCD (CX cross-coupling),
+            # evaluated at the local n_e and T_e
             n_e_at_Te = interp1d(self.psi_ne_eval, self.n_e, kind='linear',
                                 bounds_error=False, fill_value='extrapolate')(self.psi_Te_eval)
             ne_arr = n_e_at_Te
@@ -390,21 +402,21 @@ class SaarelmaConnorBase:
 
 
     def form_factor(self,x,type = 'ex'):
-        """Calculate the form factor for FC or charge-exchange cases
-        Currently just sets to 1, but can be updated to use a more sophisticated to account for poloidal asymmetries in the FC and CX neutral profiles.
+        """Poloidal-asymmetry form factor of the FC or CX neutrals, currently 1.
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
         x : array
-            radial grid to evaluate the form factor on
-        type : string
-            type of form factor to calculate, supporting: FC, cx
+            Radial grid (m) on which to set the form factor.
+        type : {'FC', 'cx'}
+            Which form factor to set.
+
+        Sets
+        ----
+        fFC or fCX : ndarray
+            Ones, shaped like ``x``.
         """
         assert type != 'FC' or type != 'cx', 'form factor must be for FC or cx'
-
-        # grad(r) and nFC or nCX are needed
 
         if type == 'FC':
             self.fFC = np.ones_like(x)
@@ -413,46 +425,35 @@ class SaarelmaConnorBase:
 
 
     def setup_solver_grids(self):
-        """Setup the grids for the solver and calculates the flux surface-averaged |grad(r)| and |grad(r)|^2
-        Parameters
-        ----------
-        self : object
-            instance of saarelma_connor class
+        """Build the solver radial grid and the rate and speed profiles on it.
 
-        Returns
-        -------
-        self.x_prev : ndarray, shape (n_psi,)
-            Radial grid (shifted so zero is at the separatrix) only at midplane, defined on the psi_N_pres grid.
-        self.gradr_fsa : ndarray, shape (n_psi,)
-            Flux-surface-averaged |grad(r)| at each psi_N_pres surface.
-        self.gradr2_fsa : ndarray, shape (n_psi,)
-            Flux-surface-averaged |grad(r)|^2 at each psi_N_pres surface.
-        self.S_i_pres : ndarray, shape (n_psi,)
-            Ionization cross-section at each psi_N_pres surface.
-        self.S_cx_pres : ndarray, shape (n_psi,)
-            Charge-exchange cross-section at each psi_N_pres surface.
-        self.V_cx_pres : ndarray, shape (n_psi,)
-            Volume of the charge-exchange neutral at each psi_N_pres surface.
+        Sets
+        ----
+        x_init, x_prev : ndarray
+            Outboard-midplane radius minus its separatrix value (m, 0 at the
+            separatrix, < 0 inside), one point per psi_N_pres surface.
+        S_i_pres, S_cx_pres : ndarray
+            Ionization and CX rate coefficients (m^3/s) on psi_N_pres.
+        V_cx_pres : ndarray
+            |V_cx|, the CX neutral speed (m/s), on psi_N_pres.
+        x_inner : float
+            x (m) of psi_N_inner_boundary.
+        _alpha_nodp_xinit : ndarray
+            Equilibrium factor of the Connor-Hastie alpha in its dp/dx form,
+            alpha = _alpha_nodp_xinit * dp/dx, on x_init.
         """
 
-        # self.r_psi is the outboard midplane minor radius for each flux surface for the psi_N_pres grid
-        self.x_init = self.r_psi - self.r_psi[-1] # m, radial grid (shifted so zero is at the separatrix) only at midplane, defined on the psi_N_pres grid
-        self.x_prev = self.x_init.copy() # m, radial grid (shifted so zero is at the separatrix) only at midplane, defined on the psi_N_pres grid
+        self.x_init = self.r_psi - self.r_psi[-1] # m
+        self.x_prev = self.x_init.copy() # m
 
         # interpolate quantities on Te grid to psi_N_pres grid
         self.S_i_pres = interp1d(self.psi_Te_eval, self.S_i, kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_pres)
         self.S_cx_pres = interp1d(self.psi_Te_eval, self.S_cx, kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_pres)
         self.V_cx_pres = interp1d(self.psi_Te_eval, np.abs(self.V_cx), kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_pres)
 
-        # all 1D quantities are now defined on the psi_N_pres grid, which is the same as the x_prev grid
-
         self.x_inner = interp1d(self.psi_N_pres, self.x_prev, kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_inner_boundary)
 
-        # Equilibrium-only coefficient for the Connor-Hastie alpha when
-        # written in the dp/dx form (the chain rule absorbs the dx/dpsi
-        # Jacobian).  Precomputed on the parent (sorted) self.x_init grid
-        # so that the solver grids can use np.interp without needing
-        # np.gradient.  See App. A.7 in the writeup.
+        # Connor-Hastie alpha in dp/dx form: the chain rule absorbs dx/dpsi
         _dxdpsi_xinit = np.gradient(self.x_init, self.psi_pres)
         _dVdpsi_xinit = np.gradient(self.V_plasma, self.psi_pres)
         self._alpha_nodp_xinit = (
@@ -460,80 +461,55 @@ class SaarelmaConnorBase:
             * self.mu0
             * np.sqrt(self.V_plasma / (2 * self.Rmajor * np.pi ** 2))
             * _dxdpsi_xinit
-        ) # alpha = self._alpha_nodp_xinit * dp/dx (with dp/dx evaluated on the same grid)
+        )
 
     def find_inner_boundary(self):
-        """Adaptively locate the inner boundary by finding where the neutral
-        densities (FC and/or CX) fall below user-supplied thresholds.
+        """Place the inner boundary where the estimated neutral densities fall
+        below the thresholds.
 
-        Uses the n_e profile as a proxy for the pre-solve electron
-        density to estimate nFC(x) via its exponential attenuation integral
-        (Eq. 11) and nCX(x) via the algebraic closure (Eq. 12).  The inner
-        boundary is placed at the outermost x (closest to the separatrix)
-        where *both* active thresholds are satisfied simultaneously.
+        From n_e_pres, n_FC is estimated by its attenuation integral
+        (Saarelma et al. 2023 Eq. 11) and n_CX by the algebraic closure (Eq. 12), with the
+        innermost dn_e/dx as dn_e/dx(x=-inf). The boundary goes at the point
+        nearest the separatrix where every active threshold (n_FC / n_FC(0)
+        < nFC_threshold, n_CX / max n_CX < nCX_threshold) holds. With no
+        thresholds set, x_inner is set from psi_N_inner_boundary; if no point
+        qualifies, a warning is issued and nothing changes.
 
-        If neither threshold is set (both are None), the method returns
-        immediately without changing ``self.psi_N_inner_boundary`` or
-        ``self.x_inner``.
-
-        Parameters used from self
-        -------------------------
-        self.nFC_threshold : float or None
-            nFC/nFC(x=0) must drop below this fraction.  None disables.
-        self.nCX_threshold : float or None
-            nCX/nCX_peak must drop below this fraction.  None disables.
-        self.n_e_pres, self.x_init : array
-            density on equil-defined grid and radial grid.
-        self.S_i_pres, self.S_cx_pres : array
-            Ionization and CX rate coefficients on psi_N_pres grid.
-        self.D_ped, self.gradr2_fsa, self.V_cx_pres : array
-            Diffusion and geometry arrays on psi_N_pres grid.
-        self.V_FC, self.fFC, self.fCX : float
-            FC neutral speed and form factors.
-        self.nFC_x0 : float
-            FC neutral density at the separatrix (boundary condition).
-
-        Updates
-        -------
-        self.psi_N_inner_boundary : float
-            Updated to the adaptively found inner boundary psi_N.
-        self.x_inner : float
-            Updated to the corresponding physical x coordinate (m).
+        Sets
+        ----
+        psi_N_inner_boundary : float
+            Inner boundary (psi_N).
+        x_inner : float
+            Inner boundary x (m).
         """
         if self.nFC_threshold is None and self.nCX_threshold is None:
             self.x_inner = interp1d(self.psi_N_pres, self.x_init, kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_inner_boundary)
-            return  # use fixed psi_N_inner_boundary and corresponding x_inner
+            return
 
         ne   = self.n_e_pres
         Si   = self.S_i_pres
         Scx  = self.S_cx_pres
         Dped = self.D_NEO + self._D_KBM + (self.D_ETG_x / ne)
         gr2  = self.gradr2_fsa
-        Vcx  = self.V_cx_pres      # array, local thermal CX speed
-        Vfc  = abs(self.V_FC)      # scalar FC speed
-        fFC  = self.fFC            # form factor (= 1 currently)
-        fCX  = self.fCX            # form factor (= 1 currently)
-        x    = self.x_init         # physical x, separatrix = 0, inward < 0
+        Vcx  = self.V_cx_pres
+        Vfc  = abs(self.V_FC)
+        fFC  = self.fFC
+        fCX  = self.fCX
+        x    = self.x_init
 
-        # ------------------------------------------------------------------ #
-        # nFC estimate: integrate from separatrix inward (descending x)       #
-        # nFC(x) / nFC_x0 = exp( ∫_0^x  ne*(Si+Scx)/(fFC*Vfc)  dx' )        #
-        # ------------------------------------------------------------------ #
-        order_desc = np.argsort(x)[::-1]   # index order: separatrix → core
+        # nFC(x) / nFC_x0 = exp(int_0^x ne (Si + Scx) / (fFC Vfc) dx'), integrated
+        # from the separatrix inward
+        order_desc = np.argsort(x)[::-1]
         x_desc     = x[order_desc]
         integrand  = (ne * (Si + Scx)) / (fFC * Vfc)
         cumint     = cumulative_trapezoid(integrand[order_desc], x_desc, initial=0.0)
-        nFC_ratio_desc = np.exp(cumint)    # decays < 1 going inward
+        nFC_ratio_desc = np.exp(cumint)
 
-        # map back to original (psi_N ascending) order
         nFC_ratio = np.empty_like(nFC_ratio_desc)
         nFC_ratio[order_desc] = nFC_ratio_desc
 
-        # ------------------------------------------------------------------ #
-        # nCX estimate: algebraic closure (Eq. 12)                            #
-        # nCX = -(gr2*Dped/(Vcx*fCX))*(dne/dx - dne_dx_inner)               #
-        #        - (Vfc*fFC/(Vcx*fCX))*((Si+Scx/2)/(Si+Scx))*nFC            #
-        # ------------------------------------------------------------------ #
+        # nCX = -(gr2 Dped / (Vcx fCX)) (dne/dx - dne_dx_inner)
+        #       - (Vfc fFC / (Vcx fCX)) ((Si + Scx/2) / (Si + Scx)) nFC
         dne_dx = np.gradient(ne, x)
         # Use the innermost gradient as the dne_dx_neginf proxy
         dne_dx_inner_est = dne_dx[np.argmin(x)]
@@ -542,21 +518,16 @@ class SaarelmaConnorBase:
         flux_term = -(f_arr / (Vcx * fCX)) * (dne_dx - dne_dx_inner_est)
         fc_term   = -(Vfc * fFC / (Vcx * fCX)) * ((Si + Scx / 2) / (Si + Scx)) * (self.nFC_x0 * nFC_ratio)
         nCX_est   = flux_term + fc_term
-        nCX_est   = np.maximum(nCX_est, 0.0)   # physical lower bound
+        nCX_est   = np.maximum(nCX_est, 0.0)
 
         nCX_peak  = np.max(nCX_est)
         nCX_ratio = nCX_est / nCX_peak if nCX_peak > 0 else np.zeros_like(nCX_est)
 
-        # ------------------------------------------------------------------ #
-        # Find the outermost x (closest to separatrix) where both active      #
-        # thresholds are satisfied.                                            #
-        # Work in ascending-x order (core first, separatrix last).            #
-        # ------------------------------------------------------------------ #
+        # Outermost x where all active thresholds hold (ascending x)
         asc      = np.argsort(x)
         x_asc    = x[asc]
         psi_asc  = self.psi_N_pres[asc]
 
-        # build combined mask: only consider thresholds the user activated
         mask = np.ones(len(x), dtype=bool)
         if self.nFC_threshold is not None:
             mask &= nFC_ratio[asc] < self.nFC_threshold
@@ -577,9 +548,6 @@ class SaarelmaConnorBase:
             )
             return
 
-        # The outermost (highest x, most separatrix-side) crossing point that
-        # still satisfies both thresholds. We scan inward from the separatrix
-        # (highest x in ascending order = last element) and take the first hit.
         idx       = crossing[-1]
         x_new     = float(x_asc[idx])
         psi_new   = float(psi_asc[idx])
@@ -590,15 +558,10 @@ class SaarelmaConnorBase:
         print(f"x_inner: {self.x_inner:.4f} m")
 
     def non_dimensionalize(self, x, y, L=None, n0=None):
-        """Non-dimensionalize the BVP variables.
-
-        Introduces xi = x / L and N = ne / n0 so that both the independent
-        and dependent variables are O(1).
+        """Non-dimensionalize the BVP variables as xi = x / L and N = n_e / n0.
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
         x : ndarray
             Physical radial grid (m).
         y : ndarray, shape (2, n_points)
@@ -610,14 +573,14 @@ class SaarelmaConnorBase:
 
         Sets
         ----
-        self._L, self._n0 : float
-            Stored scales for later de-normalization.
-        self.xi : ndarray
-            Normalized grid (dimensionless, -1 to 0).
-        self.N_guess : ndarray, shape (2, n_points)
-            [N, dN/dxi] initial guess in normalized units.
-        self.dNdxi_neginf : float
-            Normalized Neumann BC value.
+        _L, _n0 : float
+            The scales.
+        xi : ndarray
+            Normalized grid.
+        N_guess : ndarray, shape (2, n_points)
+            [N, dN/dxi].
+        dNdxi_neginf : float
+            Normalized dne_dx_neginf.
         """
         if L is None:
             L = abs(self.x_inner)
@@ -634,16 +597,16 @@ class SaarelmaConnorBase:
         self.dNdxi_neginf = self.dne_dx_neginf * (L / n0)
     
     def compute_post_solve_SC_neutrals(self):
-        """Franck--Condon and charge-exchange densities after ``solve_simplified()``.
+        """FC and CX neutral densities from a solved n_e (Saarelma et al. 2023 Eqs. 11-12).
 
-        Uses the same closures as ``find_inner_boundary`` (Eqs.~(11)--(12) in
-        Saarelma et al., 2023): exponential attenuation of FC neutrals
-        from the separatrix and the algebraic CX relation.
+        Older variant of the uncoupled solver's _post_solve_neutrals_sc,
+        which is what the result dictionary uses: this one assumes D_ETG_x is
+        defined on x_prev and omits De_chie_etg.
 
         Returns
         -------
         nFC, nCX : ndarray
-            Neutral densities (m^-3) on ``x``.
+            Neutral densities (m^-3) on ``x_sol``.
         """
         x = self.x_sol
         dne_dx = self.dne_dx_sol
@@ -681,16 +644,12 @@ class SaarelmaConnorBase:
         return nFC, nCX
     
     def invalidate_grid_cache(self):
-        """Drop the cached solver-grid setup (see _ensure_coefficient_grids).
-
-        Called automatically by :meth:`update_free_params`.  Call manually
-        after changing equilibrium inputs or other quantities that affect
-        ``setup_solver_grids`` / ``calc_gradr``.
-        """
+        """Clear the solver-grid cache so _ensure_coefficient_grids rebuilds it."""
         self._grid_cache = {}
 
     def _ensure_coefficient_grids(self, x_res, force=False):
-        """Run ``form_factor`` + ``setup_solver_grids`` once per ``x_res``."""
+        """Run setup_solver_grids and form_factor unless already done for this
+        ``x_res`` (or if ``force``)."""
         key = int(x_res)
         if force or self._grid_cache.get("x_res") != key:
             self.setup_solver_grids()
@@ -698,22 +657,34 @@ class SaarelmaConnorBase:
             self.form_factor(type='cx',x=self.x_init)
             self._grid_cache["x_res"] = key
 
-    def construct_C_ETG(self): # on x_init grid
-        DeltaT_e = np.gradient(self.T_e_pres * (1.60218e-19), self.x_init) # gradient in J/m, T_e_pres is in eV
-        self.C_ETG = self.De_chie_etg * self.P_tot_e / (self.S_plasma * abs(DeltaT_e)) # evaluated at x_init
+    def construct_C_ETG(self):
+        """ETG coefficient on x_init, C_ETG = De_chie_etg P_tot_e / (S_plasma |dT_e/dx|),
+        so that D_ETG = C_ETG / n_e.
+
+        Sets
+        ----
+        C_ETG : ndarray
+            (m^-1 s^-1).
+        """
+        DeltaT_e = np.gradient(self.T_e_pres * (1.60218e-19), self.x_init)
+        self.C_ETG = self.De_chie_etg * self.P_tot_e / (self.S_plasma * abs(DeltaT_e))
 
     def fsa(self,A,flux_surfaces='T_e'):
-        """Flux surface average a quantity as defined by ⟨A⟩= int(R^2Adθ)/ int(R^2dθ) in S. Saarelma et al 2023 Nucl. Fusion 63 052002
+        """Flux-surface average <A> = int R^2 A dtheta / int R^2 dtheta
+        (S. Saarelma et al 2023 Nucl. Fusion 63 052002).
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
         A : array
-            2D array of A values at each R_grid, Z_grid.
-        flux_surfaces : string
-            which flux surface to average over, supporting: T_e, psi_N_pres
-             
+            Values on the (Z, R) grid; non-finite values are treated as 0.
+        flux_surfaces : {'T_e', 'psi_N_pres'}
+            Average on the psi_Te_eval or psi_N_pres surfaces.
+
+        Returns
+        -------
+        ndarray
+            <A> per surface; NaN for psi_N <= 0.01, >= 0.99, or where no
+            closed contour around the axis exists.
         """
 
         R_axis = self.eq['raxis']
@@ -726,7 +697,7 @@ class SaarelmaConnorBase:
         else:
             assert False, 'valid flux_surfaces method must be provided'
 
-        A_clean = np.where(np.isfinite(A), A, 0.0) # replace nan values with 0.0
+        A_clean = np.where(np.isfinite(A), A, 0.0)
         A_spl = RectBivariateSpline(self.zgrid, self.rgrid, A_clean)
         fsa_A = np.full(len(psi_N_vals), np.nan)
 
@@ -744,13 +715,12 @@ class SaarelmaConnorBase:
             # (not open SOL/divertor legs or islands).
             seg = ESCAPE_state._select_core_contour(segs, R_axis, Z_axis)
             if seg is None:
-                continue  # stays NaN; callers interpolate over gaps
-            R_c, Z_c = seg[:, 0], seg[:, 1] # R, Z coordinates of the contour
+                continue
+            R_c, Z_c = seg[:, 0], seg[:, 1]
 
-            # poloidal angle measured from the magnetic axis
             # R_c_ax = (((R_c - R_axis)**2) + ((Z_c - Z_axis)**2))**0.5
             # theta_c = np.arcsin( (Z_c - Z_axis) / R_c_ax )
-            theta_c = np.arctan2(Z_c - Z_axis, R_c - R_axis) # theta at all points on contour
+            theta_c = np.arctan2(Z_c - Z_axis, R_c - R_axis)
             theta_c, R_c, Z_c = ESCAPE_state._sort_dedup_close_theta(theta_c, R_c, Z_c)
 
             A_c = A_spl(Z_c, R_c, grid=False)
@@ -765,33 +735,28 @@ class SaarelmaConnorBase:
         return fsa_A
 
     def psi_rz_expand(self,A,psi_N_A='T_e'):
-        """For A defined for each psi_N, expand to all R_grid, Z_grid.
+        """Map a 1D flux-surface profile onto the 2D (Z, R) grid via psi_RZ_N.
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
         A : array
-            1D array of A values at each psi_N.
-        psi_N_A : array
-            1D array of psi_N values at which A is defined.
+            Profile on the psi_N grid named by ``psi_N_A``.
+        psi_N_A : {'T_e', 'T_i'}
+            ``A`` is on psi_Te_eval or psi_Ti_eval.
 
         Returns
         -------
-        A_expanded : array
-            2D array of A values at each R_grid, Z_grid.
-             
+        ndarray
+            ``A`` on the (Z, R) grid; NaN outside the profile's psi_N range.
         """
 
-        # psi_N values at which A is defined
         if psi_N_A == 'T_e':
-            psi_N_A = self.psi_Te_eval # 1D array of psi_N values at which T_e is evaluated
+            psi_N_A = self.psi_Te_eval
         elif psi_N_A == 'T_i':
-            psi_N_A = self.psi_Ti_eval # 1D array of psi_N values at which T_i is evaluated
+            psi_N_A = self.psi_Ti_eval
         else:
             assert False, 'valid psi_N_A method must be provided'
 
-        # Interpolate: psi_N -> A, then evaluate on the 2D psi_N map
         A_interp = interp1d(psi_N_A, A, kind='linear',
                             bounds_error=False, fill_value=np.nan)
         return A_interp(self.psi_RZ_N)
@@ -806,9 +771,7 @@ class SaarelmaConnorBase:
         'uncoupled': 'solve_uncoupled',  # original single-equation n_e model
     }
 
-    #: Optional per-solver attributes copied into result['diagnostics'].
-    #: Read with getattr(..., None), so an attribute a given solver never
-    #: sets simply comes back as None.
+    #: Attributes copied into result['diagnostics'] (None if a solver never sets one).
     _RESULT_DIAGNOSTIC_ATTRS = (
         'picard_info', 'kbm_info', 'grad_bc_info',
         'alpha_bar_ped', 'kbm_gate_on', 'dne_dx_inner_solved',
@@ -835,13 +798,10 @@ class SaarelmaConnorBase:
                                   inspect.Parameter.KEYWORD_ONLY)}
 
     def _filter_solve_kwargs(self, model, kwargs):
-        """Drop kwargs that have no effect on the chosen model, printing which
-        ones were dropped and why (on the first call on this instance only,
-        so an ESCAPE loop does not repeat it every iteration).
+        """Keep only the kwargs the solver of ``model`` accepts.
 
-        This lets one parameter dict (e.g. ``sc_params`` in ESCAPE_solve,
-        which also holds the ``init_saarelmaconnor`` settings and the
-        arguments of the other model) drive either solver.
+        Lets one dict (e.g. ``sc_params``) drive either solver. The dropped
+        names are printed on the first call on this instance only.
 
         Returns
         -------
@@ -870,26 +830,18 @@ class SaarelmaConnorBase:
         return {k: v for k, v in kwargs.items() if k in accepted}
 
     def solve_scmodel(self, model, **kwargs):
-        """Solve the pedestal problem with the chosen physics model.
+        """Solve the pedestal with the chosen Saarelma-Connor model.
 
         Parameters
         ----------
         model : {'uncoupled', 'coupled'}
-            ``'coupled'`` solves the coupled three-equation system for n_e,
-            n_FC and n_CX via :meth:`solve_coupled`.  ``'uncoupled'`` solves
-            the original single-equation Saarelma-Connor model for n_e via
-            :meth:`solve_uncoupled`, with the neutrals recovered afterwards.
-            Both are solved in non-dimensional form with scipy.
-        free_params : dict, optional (in ``**kwargs``)
-            Free parameters (``alpha_crit``, ``C_KBM``, ``De_chie_etg``,
-            ``nFC_x0``, and ``ncx_x0_ratio`` for the coupled model).  Set on
-            the state via :meth:`update_free_params` before dispatching, so
-            they need not have been set earlier; the solver then validates
-            them.
+            'uncoupled' runs solve_uncoupled (n_e only, neutrals recovered
+            afterwards); 'coupled' runs solve_coupled (n_e, n_FC, n_CX).
         **kwargs
-            Passed to the chosen solver.  Arguments that have no effect on
-            the chosen model are dropped, and their names printed; see
-            :meth:`_filter_solve_kwargs`.
+            Solver keywords; those the solver does not accept are dropped
+            (see _filter_solve_kwargs). ``free_params`` (alpha_crit, C_KBM,
+            De_chie_etg, nFC_x0, and ncx_x0_ratio for 'coupled') is first
+            applied with update_free_params.
 
         Returns
         -------
@@ -910,10 +862,7 @@ class SaarelmaConnorBase:
         return solver(**kwargs)
 
     def _build_result_dict(self, model):
-        """Assemble the common result dictionary returned by every solver.
-
-        Both models fill the same keys, so callers parse one schema
-        regardless of which solver ran.
+        """Result dictionary returned by both solvers (same keys for both).
 
         Parameters
         ----------
@@ -930,33 +879,22 @@ class SaarelmaConnorBase:
             ``ne``, ``dne_dx`` : ndarray
                 Electron density (m^-3) and its gradient (m^-4) on ``x``.
             ``nFC``, ``nCX`` : ndarray
-                Franck-Condon and charge-exchange neutral densities
-                (m^-3) on ``x``.  Solved as unknowns by the coupled model;
-                derived from the converged n_e by the uncoupled model.
+                FC and CX neutral densities (m^-3) on ``x``: unknowns of the
+                coupled model, recovered from n_e by the uncoupled model.
             ``T_e_pres``, ``psi_N_pres`` : ndarray
-                Electron temperature and normalised flux of the input
-                profiles, passed through for downstream convenience.
+                T_e (eV) the solve used, on psi_N_pres.
             ``diagnostics`` : dict
-                Per-solver extras (Picard/KBM/shooting info, the
-                non-dimensional profiles); entries the solver never set
-                are ``None``.
+                The _RESULT_DIAGNOSTIC_ATTRS values (None if unset).
         """
         x = np.asarray(self.x_sol, dtype=float)
         ne = np.asarray(self.ne_sol, dtype=float)
 
-        # Branch on `model` rather than on which attributes happen to
-        # exist: solving uncoupled on an instance that previously ran coupled would
-        # otherwise pick up that run's stale nFC_sol / nCX_sol.
+        # Branch on `model`: attributes from an earlier solve of the other model may exist
         if model == 'coupled':
             nFC = np.asarray(self.nFC_sol, dtype=float)
             nCX = np.asarray(self.nCX_sol, dtype=float)
-            # The coupled solver does not carry the gradient as an unknown.
             dne_dx = np.gradient(ne, x)
         else:
-            # n_FC and n_CX are not unknowns of the single-equation model;
-            # they follow from the converged n_e via Saarelma Eqs. (11)-(12).
-            # Not compute_post_solve_SC_neutrals(): it assumes the solution
-            # grid matches x_init and omits De_chie_etg from D_ETG.
             nFC, nCX = self._post_solve_neutrals_sc()
             nFC = np.asarray(nFC, dtype=float)
             nCX = np.asarray(nCX, dtype=float)
@@ -977,8 +915,3 @@ class SaarelmaConnorBase:
             'diagnostics': diagnostics,
         }
         return self.result
-
-
-#: Backwards-compatible alias for the pre-refactor base-class name.  The
-#: full model (base + both solver mixins) is escape.saarelma_connor.saarelma_connor_api.saarelma_connor.
-saarelma_connor_base = SaarelmaConnorBase

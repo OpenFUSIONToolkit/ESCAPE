@@ -1,104 +1,32 @@
-"""Master electron-density boundary-condition and initial-guess helpers.
+"""n_e boundary conditions and initial guesses shared by both
+Saarelma-Connor solvers (solve_uncoupled and solve_coupled).
 
-Both Saarelma--Connor solvers in this repository -- the original
-one-equation (uncoupled) model, ``solver_uncoupled.solve_uncoupled``, and the
-coupled three-equation model, ``solver_coupled.solve_coupled`` -- resolve
-their n_e boundary conditions and build their n_e initial guess *here*, so
-the two cannot drift apart.
-
-What a solver receives
-======================
-Three things, all in SI units:
-
-``NeBCs``
-    the boundary-condition values and where they sit,
-
-``ne_init``
-    the initial n_e profile on whatever grid the caller asked for (each
-    solver is free to re-interpolate it onto its own mesh), and
-
-``(nFC_init, nCX_init)``
-    the matching neutral initial guesses -- coupled three-equation
-    state only (:func:`build_neutral_initial_guess`).
-
-Nothing else about the boundary is assumed or looked up downstream.
-
-The two pathways
-================
-There are exactly **two** n_e boundary-condition pathways, selected by
-``ne_bc_loc``.  Anything else raises:
+Boundary-condition pathways (``ne_bc_loc``); the Dirichlet value is always
+n_e(0) = ``state.ne_x0`` at the separatrix (x = 0):
 
 ``"inner"``
-    Neumann  dn_e/dx at x = x_inner   (the pedestal top)
-    Dirichlet n_e     at x = 0        (the separatrix)
-
+    Neumann dn_e/dx at x = x_inner (pedestal top): a BVP.
 ``"outer"``
-    Neumann  dn_e/dx at x = 0         (the separatrix)
-    Dirichlet n_e     at x = 0        (the separatrix)
+    Neumann dn_e/dx at x = 0 (Saarelma et al. 2023 Sec. 2.3): an IVP
+    integrated inward, with the inner boundary free.
 
-    Both conditions sit at the separatrix and the inner boundary is left
-    free -- the boundary-condition set of Saarelma et al. 2023 Sec. 2.3,
-    where the separatrix density and its gradient (their Eq. (20)) are
-    the specified data and nothing is imposed at the pedestal top.
+Neumann value (``dne_method``):
 
-The Dirichlet value is ``state.ne_x0`` in both pathways; only the
-*location of the Neumann condition* differs.
-
-Where the values come from
-==========================
-The Neumann value is selected by ``dne_method``:
-
-``"input profiles"`` (default)
-    ``dne_dx_bc`` if given (as computed by :func:`resolve_fixed_ne_bcs`),
-    else read off the input n_e profile (``state.n_e_input``, never the
-    n_e a loop writes back), so it cannot drift;
-
+``"input profiles"``
+    ``dne_dx_bc`` if given, else read off the input n_e profile
+    (``state.n_e_input``).
 ``"user"``
-    ``dne_dx_bc`` (m^-4), given directly by the user, used as given;
+    ``dne_dx_bc`` (m^-4).
+``"Saarelma2023"`` (``"outer"`` only)
+    Saarelma et al. 2023 Eq. (20), dn_e/dx(0) = -n_e(0) / sqrt(D_SOL tau_par)
+    with D_SOL = D_ped(0). It needs D_KBM, so resolve_ne_bcs leaves it
+    pending and resolve_saarelma2023_neumann fills it in.
 
-``"Saarelma2023"``  (``ne_bc_loc="outer"`` only)
-    Saarelma et al. 2023 Eq. (20), the separatrix gradient of an
-    exponential SOL with decay length sqrt(D_SOL tau_par)::
-
-        dn_e/dx|_0 = -n_e(0) / sqrt(D_SOL tau_par)
-
-    with ``tau_par`` (s) supplied by the caller and D_SOL = D_ped(0) =
-    D_NEO(0) + D_KBM(0) + C_ETG(0)/n_e(0).  D_KBM needs the n_e initial
-    guess, which needs these boundary conditions, so
-    :func:`resolve_ne_bcs` leaves this value pending and the solver fills
-    it in with :func:`resolve_saarelma2023_neumann` once its
-    initial-guess D_KBM exists.  It is computed once, before the KBM
-    Picard loop, and stays frozen for the whole solve.
-
-``dne_dx_neginf`` (the integration constant below) is used as given, else
-read off the input n_e profile at x_inner.  ``ne_inner`` (initial guess
-only) falls back to ``state.n_e``.  The Dirichlet value is ``state.ne_x0``.
-
-Values held fixed through a loop of solves
-==========================================
-``ESCAPE_solve`` overwrites ``state.n_e`` between solves, so it resolves
-all n_e boundary values once with :func:`resolve_fixed_ne_bcs` and checks
-them after each solve with :func:`check_fixed_ne_bcs`.
-
-Only what was asked for is looked up
-====================================
-:func:`resolve_ne_bcs` reads the gradient at the Neumann location the
-caller selected and **nowhere else**.  In ``"inner"`` mode the separatrix
-gradient is never evaluated; in ``"outer"`` mode the pedestal-top
-gradient is never evaluated.  ``NeBCs.dne_dx_inner`` /
-``NeBCs.dne_dx_outer`` return None for whichever end carries no
-condition, so a solver that reaches for the wrong one fails loudly
-instead of silently using a number nobody asked for.
-
-Not a boundary condition
-========================
-The original state's Eq. (6)/(7) source term carries Saarelma's constant
-of integration ``C = dn_e/dx|_{x=-inf}``, which appears in the
-combination ``(dn_e/dx - dn_e/dx|_in)``.  That is a *state constant*
-expressing "the edge neutrals are extinguished by the pedestal top", not
-a boundary condition, so it is resolved separately by
-:func:`resolve_integration_constant` and is unaffected by
-``ne_bc_loc``.
+Saarelma's integration constant C = dn_e/dx(x=-inf) of the uncoupled model
+is not a boundary condition and is resolved separately
+(resolve_integration_constant). ESCAPE_solve fixes all of these values once
+with resolve_fixed_ne_bcs and checks them after each solve with
+check_fixed_ne_bcs.
 """
 
 from dataclasses import dataclass
@@ -123,7 +51,7 @@ __all__ = [
     "integrate_from_separatrix",
 ]
 
-#: The only two supported n_e boundary-condition pathways.
+#: The supported n_e boundary-condition pathways.
 NE_BC_LOCS = ("inner", "outer")
 
 #: The supported ways of setting the Neumann value (``dne_method``).
@@ -135,14 +63,13 @@ _USER_ORIGIN = "user-specified"
 _INPUT_PROFILES_ORIGIN = "input profiles"
 _SAARELMA_ORIGIN = "Saarelma 2023 Eq. (20)"
 
-# |tanh argument| of the "tanh" initial guess at the endpoint nearer to
-# tanh_center (tanh(2) ~ 0.96), which sets the tanh width from the centre.
+# |tanh argument| of the tanh initial guesses at the endpoint nearer the centre
 _TANH_EDGE_ARG = 2.0
 
 
 @dataclass
 class NeBCs:
-    """Resolved n_e boundary conditions, in SI units.
+    """Resolved n_e boundary conditions (SI).
 
     Attributes
     ----------
@@ -156,10 +83,8 @@ class NeBCs:
         Neumann value dn_e/dx (m^-4) at :attr:`x_neumann`.  None while a
         ``"Saarelma2023"`` value is still pending (see :attr:`pending`).
     ne_inner_guess : float
-        Pedestal-top density (m^-3) used *only* to shape the initial
-        guess.  This is **not** a boundary condition: in the ``"inner"``
-        pathway nothing pins n_e(x_inner), and in the ``"outer"``
-        pathway the inner boundary is free entirely.
+        Pedestal-top density (m^-3) for the initial guess only; not a
+        boundary condition.
     origin : str
         Where ``dne_dx`` came from, for logging.
     ne_inner_origin : str
@@ -169,8 +94,7 @@ class NeBCs:
     tau_par : float or None
         Parallel loss time (s) of the ``"Saarelma2023"`` method.
     D_sol : float or None
-        D_SOL = D_ped(0) (m^2/s) used by the ``"Saarelma2023"`` method,
-        set by :func:`resolve_saarelma2023_neumann`.
+        D_SOL = D_ped(0) (m^2/s) of the ``"Saarelma2023"`` method.
     """
 
     loc: str
@@ -205,7 +129,7 @@ class NeBCs:
         return self.dne_dx if self.loc == "outer" else None
 
     def describe(self, prefix=""):
-        """Multi-line summary for a solver's verbose block."""
+        """Multi-line summary of the boundary conditions, each line prefixed by ``prefix``."""
         where = "x_inner" if self.loc == "inner" else "x = 0"
         dne_dx = ("pending" if self.pending
                   else f"{self.dne_dx:.3e} m^-4")
@@ -229,17 +153,21 @@ class NeBCs:
 
 
 def check_picard_relax(picard_relax):
-    """Validate ``picard_relax`` and return ``(relax_at, spec)``.
+    """Validate the Picard relaxation factor or schedule.
 
-    ``picard_relax`` is either a float in (0, 1] used for every Picard
-    iteration, or a schedule ``[(it_start, relax), ...]``: ``relax``
-    applies from Picard iteration ``it_start`` (1-based) until the next
-    entry's ``it_start``.  The first entry must start at iteration 1.
-    E.g. ``[(1, 1.0), (11, 0.5), (31, 0.2)]`` is undamped for 10
-    iterations, then relax = 0.5 to iteration 30, then 0.2 (damping
-    1 - relax = 0, 0.5, 0.8).  ``relax_at(it)`` gives the value for
-    iteration ``it``; ``spec`` is a JSON-friendly copy for kbm_info.
-    Shared by the uncoupled and coupled solvers.
+    Parameters
+    ----------
+    picard_relax : float or list of (int, float)
+        A relaxation in (0, 1] for every iteration, or a schedule
+        ``[(it_start, relax), ...]`` that must start at iteration 1, e.g.
+        ``[(1, 1.0), (11, 0.5)]`` (undamped for 10 iterations, then 0.5).
+
+    Returns
+    -------
+    relax_at : callable
+        relax_at(it) is the relaxation of Picard iteration ``it`` (1-based).
+    spec : float or list
+        JSON-friendly copy of the input, for kbm_info.
     """
     if np.isscalar(picard_relax):
         schedule = [(1, float(picard_relax))]
@@ -275,15 +203,7 @@ def check_picard_relax(picard_relax):
 
 
 def check_ne_bc_loc(ne_bc_loc):
-    """Validate and normalise the boundary-condition pathway flag.
-
-    Raises
-    ------
-    ValueError
-        For anything other than ``"inner"`` or ``"outer"`` -- including
-        the legacy ``ne_inner_bc="dirichlet"`` pathway (Dirichlet at both
-        ends), which is no longer supported.
-    """
+    """Return ``ne_bc_loc`` lower-cased; raise ValueError unless it is "inner" or "outer"."""
     loc = str(ne_bc_loc).lower()
     if loc not in NE_BC_LOCS:
         raise ValueError(
@@ -297,19 +217,17 @@ def check_ne_bc_loc(ne_bc_loc):
 
 
 def check_dne_method(dne_method, ne_bc_loc, dne_dx_bc=None, tau_par=None):
-    """Validate and normalise the Neumann-value flag ``dne_method``.
+    """Validate ``dne_method`` against the pathway and its inputs.
 
-    Checks that the method is compatible with the pathway and that exactly
-    the inputs it uses were supplied, so an argument that would otherwise
-    be silently ignored raises instead.
+    Raises ValueError for an unknown method, 'Saarelma2023' with
+    ne_bc_loc='inner' or without a positive ``tau_par``, 'user' without
+    ``dne_dx_bc``, or ``dne_dx_bc`` / ``tau_par`` given to a method that
+    does not use it.
 
-    Raises
-    ------
-    ValueError
-        For an unknown method; ``"Saarelma2023"`` with
-        ``ne_bc_loc="inner"``; ``"user"`` without ``dne_dx_bc``;
-        ``"Saarelma2023"`` without a positive ``tau_par``; or
-        ``dne_dx_bc`` / ``tau_par`` given to a method that does not use it.
+    Returns
+    -------
+    str
+        The method, spelled as in NE_DNE_METHODS.
     """
     lookup = {m.lower(): m for m in NE_DNE_METHODS}
     method = lookup.get(str(dne_method).lower())
@@ -347,7 +265,7 @@ def check_dne_method(dne_method, ne_bc_loc, dne_dx_bc=None, tau_par=None):
 
 
 def _check_negative_slope(loc, dne_dx_val):
-    """Raise unless the Neumann slope is strictly negative."""
+    """Raise ValueError unless the Neumann slope ``dne_dx_val`` is strictly negative."""
     if not dne_dx_val < 0.0:
         where = "x_inner" if loc == "inner" else "0"
         raise ValueError(
@@ -358,12 +276,7 @@ def _check_negative_slope(loc, dne_dx_val):
 
 
 def _ne_on_x_init(state):
-    """``state.n_e`` (m^-3, on ``state.psi_ne_eval``) interpolated onto the
-    solver grid ``state.x_init`` (via ``state.psi_N_pres``).
-
-    Re-interpolated on every call rather than reusing ``state.n_e_pres``,
-    so the boundary conditions always follow the current ``state.n_e``.
-    """
+    """The current ``state.n_e`` (m^-3) on psi_N_pres, i.e. on the x_init grid."""
     return interp1d(state.psi_ne_eval, state.n_e, kind="linear",
                     bounds_error=False,
                     fill_value="extrapolate")(state.psi_N_pres)
@@ -376,24 +289,23 @@ def _profile_gradient_at(state, x_at):
 
 
 def _profile_ne_inner(state, x_inner):
-    """n_e(x_inner) (m^-3) from ``state.n_e``, with the parent class's
-    manual-ne_x0 offset applied."""
+    """n_e(x_inner) (m^-3) from the current ``state.n_e``; with a user ne_x0
+    the profile is first shifted to meet it at the separatrix."""
     ne_prof = _ne_on_x_init(state)
     ne_inner_val = float(np.interp(x_inner, state.x_init, ne_prof))
     if getattr(state, "ne_x0_manual", False):
-        # Shift the whole profile so it meets the manually set separatrix
-        # density (same convention as the original inline block).
         ne_inner_val += (state.ne_x0
                          - float(np.interp(0.0, state.x_init, ne_prof)))
     return ne_inner_val
 
 
-# psi_N tolerance for the input profile reaching a boundary-condition location
+# psi_N tolerance on the input profile's range
 _PSI_TOL = 1e-9
 
 
 def _input_ne_profile(state):
-    """The input n_e profile ``(psi_N, n_e)`` kept on the state at construction."""
+    """The input n_e profile ``(psi_N, n_e)`` kept on the state at
+    construction; raises ValueError if missing or malformed."""
     psi = getattr(state, "psi_ne_input", None)
     n_e = getattr(state, "n_e_input", None)
     if psi is None or n_e is None:
@@ -412,7 +324,7 @@ def _input_ne_profile(state):
 
 
 def _check_in_input_range(state, name, psi):
-    """Raise if psi_N = ``psi`` is outside the input n_e profile (no extrapolation)."""
+    """Raise ValueError if psi_N = ``psi`` is outside the input n_e profile; ``name`` labels the error."""
     psi_ne, _ = _input_ne_profile(state)
     if not psi_ne[0] - _PSI_TOL <= psi <= psi_ne[-1] + _PSI_TOL:
         raise ValueError(
@@ -441,7 +353,7 @@ def _input_gradient_at(state, psi, name="psi_N"):
 
 
 def _psi_at_x(state, x):
-    """psi_N at SI ``x`` on the solver grid."""
+    """psi_N at ``x`` (m) on the solver grid."""
     return float(np.interp(x, state.x_init, state.psi_N_pres))
 
 
@@ -450,40 +362,29 @@ def resolve_ne_bcs(state, ne_bc_loc, dne_method="input profiles", dne_dx_bc=None
                    require_negative_slope=False):
     """Resolve the n_e boundary conditions for one solve.
 
-    The Neumann value is set as ``dne_method`` says; ``ne_inner`` is used
-    when given and otherwise read off ``state.n_e``.  Only the two
-    conditions belonging to ``ne_bc_loc`` are looked up; the gradient at
-    the other end of the domain is never evaluated.
-
-    With ``dne_method="Saarelma2023"`` the returned ``NeBCs`` is
-    :attr:`~NeBCs.pending`: the solver must call
-    :func:`resolve_saarelma2023_neumann` once its initial-guess D_KBM is
-    available, before it uses ``dne_dx``.
+    Only the Neumann value at the ``ne_bc_loc`` location is evaluated. With
+    ``dne_method="Saarelma2023"`` the result is pending until
+    resolve_saarelma2023_neumann is called. Also sets ``state.ne_inner`` and
+    ``state.dne_dx_inner`` / ``dne_dx_neginf`` ("inner") or
+    ``state.dne_dx_outer`` ("outer").
 
     Parameters
     ----------
     state : saarelma_connor
-        Solver instance.  ``state.n_e_input``, ``state.psi_ne_input``,
-        ``state.psi_N_pres``, ``state.x_init``, ``state.ne_x0`` and
-        ``state.x_inner`` must already be set (i.e. call this after the
-        equilibrium/profile setup and after ``find_inner_boundary``).
+        Needs n_e_input, psi_ne_input, psi_N_pres, x_init, ne_x0 and x_inner (< 0).
     ne_bc_loc : {"inner", "outer"}
-        Boundary-condition pathway; see the module docstring.
+        Location of the Neumann condition.
     dne_method : {"input profiles", "user", "Saarelma2023"}
-        How the Neumann value is set; see the module docstring.
-        ``"Saarelma2023"`` is valid only with ``ne_bc_loc="outer"``.
-    dne_dx_bc : float, optional
-        Neumann value dn_e/dx (m^-4), imposed at x_inner (``"inner"``) or
-        the separatrix (``"outer"``).  Required by ``"user"``; optional for
-        ``"input profiles"``, which otherwise reads it off the input profile.
-    ne_inner : float, optional
-        Pedestal-top density (m^-3) for the initial guess only.  None reads
-        it off ``state.n_e`` at x_inner.
-    tau_par : float, optional
-        Parallel loss time (s) for ``dne_method="Saarelma2023"``.
+        How the Neumann value is set (see the module docstring).
+    dne_dx_bc : float or None
+        Neumann value dn_e/dx (m^-4); required by "user".
+    ne_inner : float or None
+        Pedestal-top density (m^-3) for the initial guess; None reads it off
+        ``state.n_e`` at x_inner.
+    tau_par : float or None
+        Parallel loss time (s) for "Saarelma2023".
     require_negative_slope : bool
-        Raise if the resolved slope is not strictly negative.  The
-        original-state solvers set this; the coupled solvers do not.
+        Raise if the Neumann value is not strictly negative.
 
     Returns
     -------
@@ -499,9 +400,9 @@ def resolve_ne_bcs(state, ne_bc_loc, dne_method="input profiles", dne_dx_bc=None
             f"x_inner = {x_inner} must be strictly less than 0 (the "
             "separatrix)."
         )
-    ne_outer = float(state.ne_x0)          # Dirichlet, always at x = 0
+    ne_outer = float(state.ne_x0)
 
-    # ---- the Neumann value, read only where the pathway puts it -------
+    # Neumann value
     if method == "user":
         dne_dx_val = float(dne_dx_bc)
         origin = _USER_ORIGIN
@@ -513,17 +414,14 @@ def resolve_ne_bcs(state, ne_bc_loc, dne_method="input profiles", dne_dx_bc=None
             dne_dx_val = _input_gradient_at(state, psi_neumann,
                                             "Neumann location psi_N")
         origin = _INPUT_PROFILES_ORIGIN
-    else:  # "Saarelma2023"
-        # Needs D_SOL = D_ped(0), hence D_KBM, hence the n_e initial guess
-        # built from these very BCs -- so it is left pending here and set
-        # by resolve_saarelma2023_neumann once the solver has D_KBM.
+    else:  # "Saarelma2023": pending until the solver has D_KBM
         dne_dx_val = None
         origin = _SAARELMA_ORIGIN
 
     if require_negative_slope and dne_dx_val is not None:
         _check_negative_slope(loc, dne_dx_val)
 
-    # ---- pedestal-top density for the initial guess only --------------
+    # Pedestal-top density, for the initial guess only
     if ne_inner is not None:
         ne_inner_guess = float(ne_inner)
         ne_inner_origin = _USER_ORIGIN
@@ -531,8 +429,7 @@ def resolve_ne_bcs(state, ne_bc_loc, dne_method="input profiles", dne_dx_bc=None
         ne_inner_guess = _profile_ne_inner(state, x_inner)
         ne_inner_origin = _STATE_NE_ORIGIN
 
-    # Kept for backwards compatibility with callers/notebooks that read
-    # these attributes off the state after a solve.
+    # Read off the state by callers after a solve
     state.ne_inner = ne_inner_guess
     if loc == "inner":
         state.dne_dx_inner = dne_dx_val
@@ -549,19 +446,12 @@ def resolve_ne_bcs(state, ne_bc_loc, dne_method="input profiles", dne_dx_bc=None
 
 def resolve_saarelma2023_neumann(state, bcs, x_D_KBM, D_KBM,
                                  require_negative_slope=False):
-    """Fill in a pending ``dne_method="Saarelma2023"`` Neumann value.
+    """Set the "Saarelma2023" Neumann value, a no-op for other methods.
 
-    Saarelma et al. 2023 Eq. (20), the separatrix gradient of an
-    exponential SOL with decay length sqrt(D_SOL tau_par)::
-
-        dn_e/dx|_0 = -n_e(0) / sqrt(D_SOL tau_par),
-        D_SOL = D_ped(0) = D_NEO(0) + D_KBM(0) + C_ETG(0) / n_e(0).
-
-    Solvers call this with the D_KBM built from the n_e initial guess
-    before the KBM Picard loop.  ``solve_uncoupled`` calls it again on
-    every Picard iteration with the refreshed D_KBM, so D_SOL evolves
-    with the iterates; the other solvers keep it frozen for the whole
-    solve.  A no-op for the other methods.
+    Saarelma et al. 2023 Eq. (20): dn_e/dx(0) = -n_e(0) / sqrt(D_SOL tau_par),
+    with D_SOL = D_NEO(0) + D_KBM(0) + C_ETG(0) / n_e(0). solve_uncoupled
+    refreshes it every Picard iteration; solve_coupled computes it once from
+    the initial-guess D_KBM. Also sets ``state.dne_dx_outer`` and ``state.D_sol``.
 
     Parameters
     ----------
@@ -570,11 +460,16 @@ def resolve_saarelma2023_neumann(state, bcs, x_D_KBM, D_KBM,
     bcs : NeBCs
         From :func:`resolve_ne_bcs`; updated in place and returned.
     x_D_KBM : array_like
-        SI grid (m) on which ``D_KBM`` is given; need not be sorted.
+        Grid (m) of ``D_KBM``; need not be sorted.
     D_KBM : array_like
         KBM diffusivity (m^2/s) on ``x_D_KBM``.
     require_negative_slope : bool
-        As in :func:`resolve_ne_bcs`.
+        Raise if the value is not strictly negative.
+
+    Returns
+    -------
+    NeBCs
+        ``bcs``.
     """
     if bcs.method != "Saarelma2023":
         return bcs
@@ -611,43 +506,36 @@ def resolve_saarelma2023_neumann(state, bcs, x_D_KBM, D_KBM,
 
 def build_ne_initial_guess(state, x_grid, initial_guess, bcs,
                            tanh_center=None, x_pwg=None):
-    """SI electron-density initial guess (m^-3) on ``x_grid`` (m).
+    """Electron-density initial guess (m^-3) on ``x_grid``.
 
-    Shapes are anchored on the resolved boundary conditions: every option
-    meets the outer Dirichlet value ``bcs.ne_outer`` at the separatrix
-    and rises to ``bcs.ne_inner_guess`` at the pedestal top.
+    "linear", "tanh" and "tanh_linear" run from ``bcs.ne_inner_guess`` at
+    x_inner to ``bcs.ne_outer`` at the separatrix; "state" interpolates the
+    current ``state.n_e``.
 
     Parameters
     ----------
-    state : class
-        Used only by the profile-reading options.
+    state : saarelma_connor
+        Used by "state" and "tanh_linear".
     x_grid : array_like
-        SI radial grid (m), 0 at the separatrix.  Need not be sorted.
+        Radial grid (m), 0 at the separatrix; need not be sorted.
     initial_guess : {"state", "linear", "tanh", "tanh_linear"}
+        Shape of the guess.
     bcs : NeBCs
-        From :func:`resolve_ne_bcs`.
+        From resolve_ne_bcs.
     tanh_center : float or None
-        Centre (SI m, strictly inside (x_inner, 0)) of the ``"tanh"``
-        guess, its only shape parameter; None puts it at the midpoint.
-        The tanh meets ``bcs.ne_inner_guess`` at x_inner and
-        ``bcs.ne_outer`` at x = 0 exactly, and its half-width is the
-        distance from the centre to the nearer endpoint divided by
-        ``_TANH_EDGE_ARG``.  A centred tanh is symmetric with the
-        smallest slopes; a centre near 0 stays flat and then drops
-        steeply to ne_outer, and a centre near x_inner drops steeply
-        first and then flattens towards the separatrix.
+        Centre (m, strictly inside (x_inner, 0)) of the "tanh" guess; None is
+        the midpoint. Its half-width is the distance to the nearer endpoint
+        divided by _TANH_EDGE_ARG, and it is rescaled to meet both end values.
     x_pwg : float or None
-        Pedestal top (SI m, strictly inside (x_inner, 0)) of the
-        ``"tanh_linear"`` guess, e.g. psi_N = 1 - pedestal width.  That
-        guess is the line L(x) through ``bcs.ne_inner_guess`` at x_inner
-        with the ``state.n_e`` slope dn_e/dx at x_inner, plus, on
-        [x_pwg, 0], ``(ne_outer - L(0)) S(x)``.  S is a tanh centred at
-        x_pwg/2 (half-width |x_pwg|/(2 _TANH_EDGE_ARG)) minus its tangent
-        line at x_pwg, rescaled so S(x_pwg) = S'(x_pwg) = 0 and S(0) = 1:
-        n_e and dn_e/dx are both continuous at x_pwg and the guess meets
-        ``bcs.ne_outer`` at the separatrix.  S is monotone (the tanh slope
-        on [x_pwg, 0] is never below its value at x_pwg), so the guess
-        falls monotonically when L(0) > ne_outer.
+        Pedestal top (m, strictly inside (x_inner, 0)) of the "tanh_linear"
+        guess: the line through ne_inner_guess with the state.n_e slope at
+        x_inner, plus on [x_pwg, 0] a tanh step S scaled to reach ne_outer at
+        0, with S and S' zero at x_pwg (n_e and dn_e/dx continuous).
+
+    Returns
+    -------
+    ndarray
+        n_e (m^-3) on ``x_grid``.
     """
     x_grid = np.asarray(x_grid, dtype=float)
     x_left = float(bcs.x_inner)
@@ -671,13 +559,11 @@ def build_ne_initial_guess(state, x_grid, initial_guess, bcs,
                 f"tanh_center = {center} m must lie strictly inside "
                 f"(x_inner, 0) = ({x_left}, {x_right}) m."
             )
-        # Width from the nearer endpoint: the tanh saturates (flattens) on
-        # the far side and is steepest next to the nearer one.
         h = min(center - x_left, x_right - center) / _TANH_EDGE_ARG
         t = np.tanh((x_grid - center) / h)
         t_in = np.tanh((x_left - center) / h)
         t_out = np.tanh((x_right - center) / h)
-        # Rescaled so s_ne is exactly 1 at x_inner and 0 at the separatrix.
+        # s_ne = 1 at x_inner, 0 at the separatrix
         s_ne = (t_out - t) / (t_out - t_in)
         return ne_outer_val + (ne_inner_val - ne_outer_val) * s_ne
 
@@ -690,12 +576,11 @@ def build_ne_initial_guess(state, x_grid, initial_guess, bcs,
                 f"x_pwg = {x_p} m must lie strictly inside "
                 f"(x_inner, 0) = ({x_left}, {x_right}) m."
             )
-        # Linear inboard piece: ne_inner and the profile slope at x_inner.
+        # Linear piece through ne_inner with the profile slope at x_inner
         slope = _profile_gradient_at(state, x_left)
         line = ne_inner_val + slope * (x_grid - x_left)
         line_0 = ne_inner_val + slope * (x_right - x_left)
-        # Step over [x_pwg, 0]: a tanh minus its tangent line at x_pwg, so
-        # the step and its slope are both 0 at x_pwg; rescaled to 1 at 0.
+        # Step on [x_pwg, 0]: a tanh minus its tangent at x_pwg, rescaled to 1 at 0
         center = 0.5 * (x_p + x_right)
         h = (x_right - center) / _TANH_EDGE_ARG
 
@@ -715,69 +600,49 @@ def build_ne_initial_guess(state, x_grid, initial_guess, bcs,
 
 def build_neutral_initial_guess(state, x_grid, ne_init,
                                 nFC_ic="solve", nCX_ic="solve"):
-    """SI neutral initial guesses ``(nFC_init, nCX_init)`` in m^-3 on
-    ``x_grid`` (m), for a given electron-density guess ``ne_init``.
-
-    Used by the coupled three-equation solver (``solve_coupled``), as
-    :func:`build_ne_initial_guess` is for n_e.
+    """Neutral initial guesses for the coupled solver at a given n_e guess.
 
     Parameters
     ----------
     state : saarelma_connor
-        Supplies the frozen coefficient arrays on ``state.x_init`` and
-        the separatrix values ``nFC_x0`` / ``nCX_x0``.
+        Supplies the coefficient arrays on ``state.x_init`` and the
+        separatrix values ``nFC_x0`` / ``nCX_x0``.
     x_grid : array_like
-        SI radial grid (m), 0 at the separatrix.  Need not be sorted;
-        the returned arrays follow the order of ``x_grid``.
+        Radial grid (m), 0 at the separatrix; need not be sorted.
     ne_init : array_like
-        SI electron-density guess (m^-3) on ``x_grid``, e.g. from
-        :func:`build_ne_initial_guess`.
+        n_e guess (m^-3) on ``x_grid``.
     nFC_ic : {"solve", "state"}
-        ``"solve"``
-            Integrate the FC neutral equation (Eq. (14) of Saarelma et
-            al. 2023) analytically at the frozen ``ne_init``.  With
-            n_e fixed the equation is exactly homogeneous and linear in
-            u = f_FC n_FC, so an integrating factor gives it in closed
-            form.
-        ``"state"``
-            Interpolate the previous Saarelma-Connor solution
-            ``state.nFC`` (given on ``state.psi_nFC_eval``, set by
-            ``ESCAPE_solve``) onto ``x_grid``.
+        "solve" integrates Saarelma et al. 2023 Eq. 14, |V_FC| d(f_FC n_FC)/dx =
+        n_e (S_i + S_CX) n_FC, in closed form from the separatrix; "state"
+        interpolates the previous solution ``state.nFC``, floored at
+        1e-15 nFC_x0.
     nCX_ic : {"solve", "scale nFC", "state"}
-        ``"solve"``
-            Integrate the CX neutral equation (Eq. (10)) analytically at
-            the frozen ``ne_init`` *and* the FC guess just built,
-            keeping the FC source term.
-        ``"scale nFC"``
-            ``nCX_init = nFC_init * nCX_x0 / nFC_x0``.
-        ``"state"``
-            As above, from ``state.nCX`` on ``state.psi_nCX_eval``.
+        "solve" integrates Eq. 10, |V_CX| d(f_CX g n_CX)/dx =
+        n_e (S_i n_CX - S_CX n_FC / 2), with an integrating factor from
+        the separatrix; "scale nFC" uses nFC_init nCX_x0 / nFC_x0; "state"
+        interpolates ``state.nCX``, floored at 1e-15 nCX_x0.
 
-    Notes
-    -----
-    Every branch is evaluated on the grid sorted in *descending* x, i.e.
-    integrating inward from the separatrix, where the Dirichlet data
-    ``nFC_x0`` / ``nCX_x0`` live; the results are scattered back into
-    the caller's ordering before being returned.
+    Returns
+    -------
+    nFC_init, nCX_init : ndarray
+        Neutral densities (m^-3) in the order of ``x_grid``.
     """
     x_grid = np.asarray(x_grid, dtype=float)
     ne_init = np.asarray(ne_init, dtype=float)
 
-    # Everything is built on the descending-x ordering (separatrix first),
-    # because that is the end that carries the neutral Dirichlet data.
+    # Built in descending x (separatrix first), where the Dirichlet data are
     order_desc = np.argsort(x_grid)[::-1]
     x_desc = x_grid[order_desc]
-    ne_desc = ne_init[order_desc]                                   # m^-3
+    ne_desc = ne_init[order_desc]
     Si_desc = np.interp(x_desc, state.x_init, state.S_i_pres)
     Scx_desc = np.interp(x_desc, state.x_init, state.S_cx_pres)
     fFC_desc = np.interp(x_desc, state.x_init, state.fFC)
     fCX_desc = np.interp(x_desc, state.x_init, state.fCX)
     g_desc = np.interp(x_desc, state.x_init, state.gradr2_fsa)
-    Vcx_desc = np.interp(x_desc, state.x_init, np.abs(state.V_cx_pres))  # m/s
+    Vcx_desc = np.interp(x_desc, state.x_init, np.abs(state.V_cx_pres))
 
     def _state_on_desc(name, psi_name):
-        """Interpolate the psi_N-tabulated state profile ``state.<name>``
-        (on ``state.<psi_name>``) onto x_desc."""
+        """``state.<name>`` (on ``state.<psi_name>``) interpolated onto x_desc."""
         vals = np.asarray(getattr(state, name, []), dtype=float)
         psi_n = np.asarray(getattr(state, psi_name, []), dtype=float)
         if vals.size == 0 or vals.size != psi_n.size:
@@ -790,7 +655,7 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
         psi_to_x = interp1d(state.psi_N_pres, state.x_init, kind='linear',
                             bounds_error=False, fill_value='extrapolate')
         x_n = psi_to_x(psi_n)
-        order = np.argsort(x_n)   # np.interp needs ascending abscissae
+        order = np.argsort(x_n)
         return np.interp(x_desc, x_n[order], vals[order])
 
     def _scatter(vals_desc):
@@ -798,9 +663,9 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
         out[order_desc] = vals_desc
         return out
 
-    # ---- n_FC --------------------------------------------------------
+    # n_FC
     if nFC_ic == "solve":
-        # Eq. (14) of Saarelma et al. (2023) at frozen n_e:
+        # Saarelma et al. 2023 Eq. 14 at frozen n_e:
         #   |V_FC| d/dx[f_FC n_FC] = n_e (S_i + S_CX) n_FC,
         # homogeneous in u = f_FC n_FC, so the integrating factor from
         # the separatrix gives n_FC in closed form.
@@ -810,9 +675,7 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
         cumint_desc = cumulative_trapezoid(integrand_init, x_desc, initial=0.0)
         nFC_on_desc = state.nFC_x0 * np.exp(cumint_desc)
     elif nFC_ic == "state":
-        # Previous-iteration FE solutions undershoot to tiny negatives in
-        # the core where n_FC has decayed away; floor them at a small
-        # positive fraction of the separatrix value rather than reject.
+        # Previous solutions can undershoot slightly below 0 in the core
         nFC_on_desc = np.clip(_state_on_desc('nFC', 'psi_nFC_eval'),
                               1e-15 * state.nFC_x0, None)
     else:
@@ -827,10 +690,10 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
             f"nFC_init = {nFC_init} is negative, which is not allowed."
         )
 
-    # ---- n_CX --------------------------------------------------------
+    # n_CX
     if nCX_ic == "solve":
         # Initial guess for nCX from the n_CX fluid governing equation
-        # (Eq. (10) of Saarelma-Connor):
+        # (Saarelma et al. 2023 Eq. 10):
         #
         #   |V_CX| d/dx[ f_CX g n_CX ] = n_e (n_CX S_i - (S_CX/2) n_FC)
         #
@@ -859,7 +722,6 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
     elif nCX_ic == "scale nFC":
         nCX_init = nFC_init * state.nCX_x0 / state.nFC_x0
     elif nCX_ic == "state":
-        # Same floor as the manual n_FC branch, relative to nCX_x0.
         nCX_init = _scatter(np.clip(_state_on_desc('nCX', 'psi_nCX_eval'),
                                     1e-15 * state.nCX_x0, None))
     else:
@@ -871,23 +733,16 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
 
 
 def resolve_integration_constant(state, dne_dx_neginf=None):
-    """Saarelma's constant of integration C = dn_e/dx|_{x=-inf} (m^-4).
+    """Saarelma's integration constant C = dn_e/dx(x=-inf) (m^-4) of the uncoupled model.
 
-    ``dne_dx_neginf`` is used as given when not None; otherwise C is read
-    off the input n_e profile (``state.n_e_input``) at x_inner, so it cannot
-    drift with the n_e a loop writes back.  Raises if there is no input profile.
+    Not a boundary condition: it enters Saarelma et al. 2023 Eqs. 15/16 as (dn_e/dx - C), the
+    source accumulated from deep inside, and is resolved for both pathways.
+    Uses ``dne_dx_neginf`` if given, else the input n_e gradient at x_inner.
 
-    **Not a boundary condition.**  In the original state this is the
-    particle flux left over where the edge-neutral ionisation source has
-    died out; it enters Eqs. (6)/(7) only through the combination
-    ``(dn_e/dx - dn_e/dx|_in)``, which is the accumulated source between
-    the deep interior and x.  Saarelma et al. take it from the measured
-    gradient at the pedestal top, which is legitimate exactly when the
-    neutrals really are extinguished there.
-
-    Because it is a state constant rather than a boundary condition it is
-    resolved independently of ``ne_bc_loc`` -- an ``"outer"`` solve still
-    needs it.
+    Returns
+    -------
+    float
+        C, also stored as ``state.dne_dx_neginf``.
     """
     if dne_dx_neginf is not None:
         val = float(dne_dx_neginf)
@@ -899,41 +754,42 @@ def resolve_integration_constant(state, dne_dx_neginf=None):
 
 
 def resolve_fixed_ne_bcs(state, sc_params, model):
-    """Resolve n_e(0), the Neumann dn_e/dx and (uncoupled) dn_e/dx(x=-inf) once, to be
-    held fixed through the ESCAPE loop.  Each is the user's value if given,
-    else read off the input n_e profile on its own psi_N points (dn_e/dpsi_N
-    by ``np.gradient``, edge_order=2, times dpsi_N/dx of the solver grid).
+    """Resolve the n_e boundary values once, to be held fixed through the ESCAPE loop.
+
+    n_e(0), the Neumann dn_e/dx and (uncoupled) dn_e/dx(x=-inf) are each the
+    user's value if given, else read off the input n_e profile. Sets
+    ``state.ne_x0`` and ``state.ne_x0_manual``.
 
     Parameters
     ----------
     state : ESCAPE
-        Holds the input n_e profile and equilibrium; ``state.ne_x0`` is set.
+        Holds the input n_e profile and the equilibrium.
     sc_params : dict
-        Saarelma-Connor parameters.  Read: ``ne_grad_bc_loc``,
-        ``psi_N_inner_boundary``, ``dne_method`` ('input profiles', the
-        default, or 'user'), ``dne_dx_bc``, ``dne_dx_neginf``.
-        Popped: ``ne_x0`` (m^-3; default the profile at psi_N = 1) and
-        ``psi_N_dne_dx_neginf`` (default ``psi_N_inner_boundary``).
+        Reads ``ne_grad_bc_loc``, ``psi_N_inner_boundary`` (required),
+        ``dne_method`` ('input profiles' or 'user'), ``dne_dx_bc``,
+        ``dne_dx_neginf``; pops ``ne_x0`` (m^-3, default the profile at
+        psi_N = 1) and ``psi_N_dne_dx_neginf`` (default psi_N_inner_boundary).
     model : {'uncoupled', 'coupled'}
-        Normalised model name; the coupled model has no dn_e/dx(x=-inf).
+        Normalised model name; 'coupled' has no dn_e/dx(x=-inf).
 
     Returns
     -------
     dict
-        Values, psi_N locations, sources ('user' or 'input profiles') and the
-        ``dne_method`` to give the solves.
+        'loc', 'dne_method', 'ne_x0', 'dne_dx_bc', 'psi_N_bc',
+        'dne_dx_neginf', 'psi_N_dne_dx_neginf' and the '*_source' of each
+        value ('user' or 'input profiles').
 
     Raises
     ------
     ValueError
-        For Saarelma2023/tau_par, conflicting or misplaced inputs, or a
-        location outside the profile's psi_N range.
+        For 'Saarelma2023' or tau_par, conflicting or misplaced inputs, or a
+        location outside the input profile's psi_N range.
     """
     loc = check_ne_bc_loc(sc_params.get('ne_grad_bc_loc', 'inner'))
     psi_C_user = sc_params.pop('psi_N_dne_dx_neginf', None)
     C_user = sc_params.get('dne_dx_neginf')
 
-    # Options that would make a boundary value move, or that conflict
+    # Reject options that would let a value move, or that conflict
     method_given = sc_params.get('dne_method') is not None
     method = str(sc_params.get('dne_method') or 'input profiles').lower()
     if method == 'saarelma2023':
@@ -943,7 +799,7 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
             "separatrix gradient as sc_params['dne_dx_bc'] instead, or leave it "
             "out to take it from the given n_e profile.")
     if method not in ('user', 'input profiles'):
-        check_dne_method(method, loc)  # raises with the list of valid methods
+        check_dne_method(method, loc)
     if method == 'user' and sc_params.get('dne_dx_bc') is None:
         raise ValueError("dne_method='user' requires sc_params['dne_dx_bc'].")
     if method_given and method != 'user' and sc_params.get('dne_dx_bc') is not None:
@@ -981,7 +837,6 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
     psi_in = float(psi_in)
     psi_C = psi_in if psi_C_user is None else float(psi_C_user)
 
-    # Everything not given is read off the input n_e profile, on its own grid
     _check_in_input_range(state, 'psi_N_inner_boundary', psi_in)
 
     # n_e(x=0), Dirichlet
@@ -990,7 +845,6 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
     else:
         ne_x0, ne_x0_src = _input_ne_at(state, 1.0), 'input profiles'
     state.ne_x0 = ne_x0
-    # read by the initial guess's pedestal-top density (_profile_ne_inner)
     state.ne_x0_manual = ne_x0_src == 'user'
 
     # The Neumann value at the chosen location
@@ -1006,7 +860,7 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
     elif C_user is not None:
         dne_dx_neginf, C_src, psi_C = float(C_user), 'user', None
     elif loc == 'inner' and abs(psi_C - psi_in) <= _PSI_TOL:
-        # dn_e/dx at x_inner either way: the inner Neumann value and its source
+        # same location as the inner Neumann value
         dne_dx_neginf, C_src = dne_dx_bc, bc_src
     else:
         dne_dx_neginf = _input_gradient_at(state, psi_C, 'psi_N_dne_dx_neginf')
@@ -1014,7 +868,7 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
 
     return {
         'loc': loc,
-        'dne_method': bc_src,   # 'user' or 'input profiles', as the solves take it
+        'dne_method': bc_src,
         'ne_x0': ne_x0, 'ne_x0_source': ne_x0_src,
         'dne_dx_bc': dne_dx_bc, 'psi_N_bc': psi_bc, 'dne_dx_bc_source': bc_src,
         'dne_dx_neginf': dne_dx_neginf, 'psi_N_dne_dx_neginf': psi_C,
@@ -1024,8 +878,7 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
 
 def check_fixed_ne_bcs(state, fixed, model, ESCAPE_iter):
     """Raise RuntimeError if the last solve imposed n_e boundary values other
-    than ``fixed`` (from :func:`resolve_fixed_ne_bcs`); ``ESCAPE_iter`` only
-    labels the error."""
+    than ``fixed`` (from resolve_fixed_ne_bcs); ``ESCAPE_iter`` labels the error."""
     imposed = {
         'ne_x0': float(state.ne_x0),
         'loc': state.ne_bcs.loc,
@@ -1044,14 +897,8 @@ def check_fixed_ne_bcs(state, fixed, model, ESCAPE_iter):
 
 
 def reject_legacy_ne_inner_bc(ne_inner_bc):
-    """Reject the removed Dirichlet-at-the-inner-boundary pathway.
-
-    ``ne_inner_bc`` used to choose between a Dirichlet and a Neumann
-    condition at x_inner.  Only the Neumann pathway survives (it is the
-    ``ne_bc_loc="inner"`` half of the two supported layouts), so the
-    argument is kept solely to give callers a clear error rather than
-    silently changing the problem they posed.
-    """
+    """Raise ValueError unless ``ne_inner_bc`` is "neumann" (the removed
+    Dirichlet inner boundary is rejected); returns it lower-cased."""
     val = str(ne_inner_bc).lower()
     if val != "neumann":
         raise ValueError(
@@ -1068,29 +915,25 @@ def reject_legacy_ne_inner_bc(ne_inner_bc):
 
 def integrate_from_separatrix(fun, y0, x_grid, method="Radau",
                               rtol=1e-8, atol=1e-10, positive_index=0):
-    """Solve the ``"outer"`` pathway as an initial value problem.
+    """Solve the "outer" pathway as an IVP from the separatrix inward.
 
-    In ``"outer"`` mode every condition sits at the separatrix, so the
-    problem is an IVP, not a BVP: integrate ``Y' = fun(x, Y)`` with
-    ``scipy.integrate.solve_ivp`` from ``Y(x_grid[-1]) = y0`` (the
-    separatrix) inward to ``x_grid[0]`` (the inner boundary).
+    Integrates Y' = fun(x, Y) with solve_ivp from Y(x_grid[-1]) = y0 to
+    x_grid[0]; ``fun`` is vectorised as for solve_bvp. The solve fails if
+    component ``positive_index`` (n_e) reaches zero.
 
-    ``fun`` uses the ``solve_bvp`` calling convention (vectorised: ``Y``
-    of shape (n, k), returns (n, k)), so the same right-hand side serves
-    both pathways.  Integration stops, and the solve is reported as
-    failed, if component ``positive_index`` (n_e) reaches zero.
-
-    Returns an ``OptimizeResult`` carrying the ``solve_bvp`` fields the
-    solvers read -- ``x`` (ascending: ``x_grid`` plus the integrator's
-    own steps), ``y``, ``sol``, ``success``, ``message``, ``status`` --
-    so downstream code is pathway-agnostic.
+    Returns
+    -------
+    OptimizeResult
+        The solve_bvp fields the solvers read: ``x`` (ascending, x_grid plus
+        the integrator steps), ``y``, ``sol``, ``success``, ``status``,
+        ``message``, ``nfev``.
     """
     x_grid = np.asarray(x_grid, dtype=float)
 
     def _hit_zero(t, y):
         return y[positive_index]
     _hit_zero.terminal = True
-    _hit_zero.direction = -1        # positive -> zero as x decreases
+    _hit_zero.direction = -1
 
     ivp = solve_ivp(fun, (x_grid[-1], x_grid[0]), np.asarray(y0, dtype=float),
                     method=method, rtol=rtol, atol=atol,

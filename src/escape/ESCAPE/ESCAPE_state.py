@@ -332,8 +332,7 @@ class ESCAPE_state:
                                   kind='linear', bounds_error=False,
                                   fill_value='extrapolate')(self.psi_N_pres)
 
-        # B_unit (W. Guttenfelder et al 2021 Nucl. Fusion 61 056005 Sec. 3);
-        # qpsi shares the pres grid, [1:] drops the axis as psi_pres does
+        # B_unit (W. Guttenfelder et al 2021 Nucl. Fusion 61 056005 Sec. 3)
         psi_per_rad = self.psi_pres / (2 * np.pi) ** (1 if self.pol_norm else 0) # Wb/rad
         q = np.abs(np.asarray(self.eq['qpsi'], dtype=float)[1:]) # [1:] drops the axis as psi_pres does
         self.B_unit = np.abs(q / self.r_miller * np.gradient(psi_per_rad, self.r_miller)) # T
@@ -575,7 +574,7 @@ class ESCAPE_state:
             raise NotImplementedError("if n_i is not provided, must use quasi-neutrality")
 
 
-        #-------- neutral information (only required for 3D SC solver) --------#
+        #-------- neutral information (from the previous Saarelma-Connor solve) --------#
         if 'nFC' in kprof_params and 'psin_nFC' in kprof_params:
             self.nFC = kprof_params['nFC'] # m^(-3)
             self.psi_nFC_eval = kprof_params['psin_nFC']

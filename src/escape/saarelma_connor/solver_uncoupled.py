@@ -1,8 +1,6 @@
-"""Non-dimensional scipy solver for the original (implicit, uncoupled)
+"""Non-dimensional scipy solver for the original (uncoupled)
 Saarelma-Connor pedestal model: n_e only, with the neutrals recovered from the
 converged n_e.
-
-Full documentation: docs/solver_1d_documentation.tex.
 """
 
 import numpy as np
@@ -13,47 +11,42 @@ from escape.saarelma_connor import bc_ig_helpers as bcig
 from escape.helpers.impurity_dilution import dilution_factor
 
 
-# Conversion constant (eV -> J)
+# eV -> J
 _EV2J = 1.60218e-19
 
 
 class UncoupledSolverMixin:
-    """Mixin adding the original implicit Saarelma-Connor n_e-only solver
-    (report Eqs. 6-7) to saarelma_connor. The attributes set after a solve are
-    listed in docs/solver_1d_documentation.tex.
+    """Mixin adding the uncoupled n_e-only solver (solve_uncoupled) to
+    saarelma_connor.
     """
 
-    # ------------------------------------------------------------------
-    # Setup
-    # ------------------------------------------------------------------
-
     def _check_free_params_sc(self):
-        """Backwards-compatible alias for :meth:`solver.check_free_params`."""
+        """Backwards-compatible alias for check_free_params("uncoupled")."""
         self.check_free_params("uncoupled")
 
     def _ensure_sc_setup(self, x_res, free_params=None, force=False):
         """Apply free parameters, build the solver grids, form factors and
-        C_ETG, locate the inner boundary, and set the non-dim reference scales.
+        C_ETG, locate the inner boundary, and set the non-dim scales.
+
+        Sets
+        ----
+        x_inner (m), C_ETG, and the scales _L_sc = |x_inner|, _n0_sc = ne_x0,
+        _S0_sc = S_i(0), _V0_sc = L n0 S0, _D0_sc = L^2 n0 S0.
         """
         if not hasattr(self, "_grid_cache"):
             self._grid_cache = {}
 
         self.apply_free_params(free_params, model="uncoupled")
 
-        # form_factor + setup_solver_grids (cached per x_res), exactly as
-        # the parent's coupled solver does, then the ETG coefficient
-        # (which depends on the free parameter De_chie_etg).
         self._ensure_coefficient_grids(x_res, force=force)
         self.construct_C_ETG()
 
-        # Inner boundary location (same logic as solve_coupled).
         if self.psi_N_inner_boundary is None:
             if not hasattr(self, "_D_KBM"):
-                # find_inner_boundary needs a D_KBM estimate; a zeroed
-                # array (KBM off) is the conservative pre-solve choice.
+                # find_inner_boundary needs a D_KBM; start with KBM off
                 self._D_KBM = np.zeros_like(self.x_init)
             self.find_inner_boundary()
-        else: # should mostly be using this branch
+        else:
             self.x_inner = float(np.interp(
                 self.psi_N_inner_boundary, self.psi_N_pres, self.x_init
             ))
@@ -64,7 +57,7 @@ class UncoupledSolverMixin:
                 "(separatrix)."
             )
 
-        # Reference scales.
+        # Reference scales
         self._L_sc = float(abs(self.x_inner))
         self._n0_sc = float(self.ne_x0)
         S0 = float(self.S_i_pres[-1])
@@ -78,15 +71,29 @@ class UncoupledSolverMixin:
         self._D0_sc = (self._L_sc ** 2) * self._n0_sc * S0   # m^2/s
 
     def calc_D_KBM_average_sc(self, n_e_ped, x_ped, gate_mode="average"):
-        """KBM diffusivity on x_init from the pedestal-averaged Connor-Hastie
-        alpha of ``n_e_ped`` on ``x_ped``, gated as a whole (Saarelma Eqs.
-        24-25). ``gate_mode`` 'average' averages alpha over all of ``x_ped``;
-        'steep_grad' averages it over [psin* - (1 - psin*), 1], with psin*
-        the steepest pressure gradient in 0.85 <= psin <= 1. The ion
-        pressure is diluted by self.impurity_dilution (set on the ESCAPE
-        state). Also sets
-        alpha_bar_ped, alpha_frac_above, kbm_gate_on, alpha_local_ped and
-        _D_KBM.
+        """KBM diffusivity from the pedestal-averaged Connor-Hastie alpha (Saarelma et al. 2023 Eqs. 24-25).
+
+        D_KBM = (alpha_bar - alpha_crit) C_KBM c_s rho_s^2 / a everywhere if
+        alpha_bar > alpha_crit, else 0. 'average' averages alpha over all of
+        ``x_ped``; 'steep_grad' over [psin* - (1 - psin*), 1], psin* the
+        steepest pressure gradient in 0.85 <= psin <= 1. The ion pressure
+        is diluted by ``self.impurity_dilution``.
+
+        Parameters
+        ----------
+        n_e_ped : array
+            n_e (m^-3) on ``x_ped``.
+        x_ped : array
+            Grid (m).
+        gate_mode : {'average', 'steep_grad'}
+            Averaging window of alpha.
+
+        Returns
+        -------
+        ndarray
+            D_KBM (m^2/s) on x_init, also stored as ``_D_KBM``. Also sets
+            alpha_bar_ped, alpha_frac_above, kbm_gate_on, alpha_local_ped,
+            pres_ped and psin_star ('steep_grad').
         """
         gate_mode = str(gate_mode).lower()
         if gate_mode not in ("average", "steep_grad"):
@@ -101,11 +108,11 @@ class UncoupledSolverMixin:
         T_i = np.interp(x_ped, self.x_init, self.T_i_pres)   # eV
         alpha_nodp = np.interp(x_ped, self.x_init, self._alpha_nodp_xinit)
 
-        # Pa; neutral pressures neglected, quasi-neutral plasma assumed.
-        fd = dilution_factor(self.impurity_dilution, self.Z_eff, self.Z_i) # (n_i + n_imp) / n_e
+        # Neutral pressure neglected
+        fd = dilution_factor(self.impurity_dilution, self.Z_eff, self.Z_i)
         _pres = n_e_ped * (T_e + fd*T_i) * _EV2J
-        dpdx = np.gradient(_pres, x_ped)                     # Pa/m
-        _alpha = alpha_nodp * dpdx                           # dimensionless
+        dpdx = np.gradient(_pres, x_ped) # Pa/m
+        _alpha = alpha_nodp * dpdx # dimensionless
 
         if gate_mode == "steep_grad":
             psin = np.interp(x_ped, self.x_init, self.psi_N_pres)
@@ -119,8 +126,7 @@ class UncoupledSolverMixin:
             psin_star = float(psin[i_star])
             psin_lo = psin_star - (1.0 - psin_star)
             window = (psin >= psin_lo) & (psin <= 1.0)
-            # The grid starts at psin(x_inner); warn if that clips either
-            # the psin* search or the averaging window.
+            # Warn if the grid's inner edge clips the search or the window
             psin_min = float(psin.min())
             if psin_min > 0.85:
                 import warnings
@@ -156,13 +162,9 @@ class UncoupledSolverMixin:
         self._D_KBM = D_KBM_xinit
         return D_KBM_xinit
 
-    # ------------------------------------------------------------------
-    # FC attenuation kernel  E(x)  (exponent of Saarelma Eq. 11)
-    # ------------------------------------------------------------------
-
     def _exp_kernel_sc(self, n_e, x):
-        """FC attenuation kernel E(x) = exp[int_0^x n_e (S_i + S_CX) / (f_FC
-        |V_FC|) dx'] on the ascending grid ``x``.
+        """FC attenuation kernel E(x) = exp[int_0^x n_e (S_i + S_CX) / (f_FC |V_FC|) dx']
+        (Saarelma et al. 2023 Eq. 11), so n_FC = nFC_x0 E, for ``n_e`` (m^-3) on ``x`` (m).
         """
         x = np.asarray(x, dtype=float)
         n_e = np.asarray(n_e, dtype=float)
@@ -171,8 +173,7 @@ class UncoupledSolverMixin:
         fFC = np.interp(x, self.x_init, self.fFC)
         integrand = n_e * (Si + Scx) / (fFC * abs(self.V_FC))
 
-        # int_0^x with x < 0: integrate on a descending ordering
-        # (separatrix -> core) so the cumulative integral starts at 0.
+        # Integrate from the separatrix inward (descending x)
         order_desc = np.argsort(x)[::-1]
         cum_desc = cumulative_trapezoid(
             integrand[order_desc], x[order_desc], initial=0.0
@@ -182,7 +183,8 @@ class UncoupledSolverMixin:
         return np.exp(integral_from_0)
 
     def _C_cx_sc(self, x):
-        """CX-flux coefficient C_CX(x) of report Eq. (7) on ``x`` (m)."""
+        """CX coefficient C_CX = 1 - (|V_FC| f_FC / (|V_CX| f_CX)) (S_i + S_CX/2) / (S_i + S_CX)
+        of the Saarelma et al. 2023 Eq. 15 source, on ``x`` (m)."""
         x = np.asarray(x, dtype=float)
         Si = np.interp(x, self.x_init, self.S_i_pres)
         Scx = np.interp(x, self.x_init, self.S_cx_pres)
@@ -194,8 +196,13 @@ class UncoupledSolverMixin:
         )
 
     def _post_solve_neutrals_sc(self):
-        """Reconstruct <n_FC> and <n_CX> (m^-3) on ``self.x_sol`` from the
-        converged n_e via Saarelma Eqs. (11)-(12).
+        """n_FC and n_CX (m^-3) on ``x_sol`` from the converged n_e (Saarelma et al. 2023 Eqs. 11-12).
+
+        n_CX is floored at 0.
+
+        Returns
+        -------
+        nFC, nCX : ndarray
         """
         x = np.asarray(self.x_sol, dtype=float)
         n_e = np.asarray(self.ne_sol, dtype=float)
@@ -214,28 +221,24 @@ class UncoupledSolverMixin:
         nCX = np.maximum(flux_term + fc_term, 0.0)
         return nFC, nCX
 
-    # ------------------------------------------------------------------
-    # Picard bookkeeping
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _check_eq6_form_sc(eq6_form):
-        """Validate and normalise the ``eq6_form`` switch."""
+        """Return ``eq6_form`` lower-cased ('complete' or 'paper'); warns for 'paper'."""
         eq6_form = str(eq6_form).lower()
         if eq6_form not in ("complete", "paper"):
             raise ValueError(
-                "eq6_form must be 'complete' (docs/derivation_eq16.tex "
-                "Eq. 16-full) or 'paper' (report Eq. 6 / Saarelma Eq. 16 "
-                f"as printed), got {eq6_form!r}."
+                "eq6_form must be 'complete' (Saarelma et al. 2023 Eq. 16 "
+                "with the shape factor 1 + S_CX/(2 S_i) kept) or 'paper' "
+                f"(Saarelma et al. 2023 Eq. 16 as printed), got {eq6_form!r}."
             )
         if eq6_form == "paper":
             import warnings
             warnings.warn(
-                "eq6_form='paper' is the report Eq. 6 / Saarelma Eq. 16 "
+                "eq6_form='paper' is Saarelma et al. 2023 Eq. 16 "
                 "as printed, which drops the shape factor "
                 "1 + S_CX/(2 S_i) and cancels <|grad r|^2> against D_ped.  "
                 "On the DIII-D 158091 case this makes it ~35x stiffer than "
-                "the complete form (docs/derivation_eq16.tex Eq. 16-full) "
+                "the complete form "
                 "and no implementation can solve it in double precision.  "
                 "Use eq6_form='complete' instead.",
                 RuntimeWarning, stacklevel=3
@@ -244,18 +247,18 @@ class UncoupledSolverMixin:
 
     @staticmethod
     def _check_eq7_form_sc(eq7_form):
-        """Validate and normalise the ``eq7_form`` switch."""
+        """Return ``eq7_form`` lower-cased ('complete' or 'paper'); warns for 'paper'."""
         eq7_form = str(eq7_form).lower()
         if eq7_form not in ("complete", "paper"):
             raise ValueError(
-                "eq7_form must be 'complete' (corrected Saarelma Eq. 15) "
-                "or 'paper' (Saarelma Eq. 15 exactly as printed), got "
+                "eq7_form must be 'complete' (corrected Saarelma et al. 2023 Eq. 15) "
+                "or 'paper' (Saarelma et al. 2023 Eq. 15 exactly as printed), got "
                 f"{eq7_form!r}."
             )
         if eq7_form == "paper":
             import warnings
             warnings.warn(
-                "eq7_form='paper' is Saarelma Eq. 15 exactly as printed: "
+                "eq7_form='paper' is Saarelma et al. 2023 Eq. 15 exactly as printed: "
                 "-D_ped (n_e' - n_e'_in) in the bracket, i.e. D_ped instead "
                 "of <|grad r|^2> D_ped / (|V_CX| f_CX).  It leaves "
                 "1/<|grad r|^2> on the n_e (n_e' - n_e'_in) term and is "
@@ -268,7 +271,7 @@ class UncoupledSolverMixin:
 
     @staticmethod
     def _check_first_step_sc(first_step):
-        """Validate and normalise the ``first_step`` switch."""
+        """Return ``first_step`` lower-cased ('auto', 'eq6' or 'skip')."""
         first_step = str(first_step).lower()
         if first_step not in ("auto", "eq6", "skip"):
             raise ValueError(
@@ -278,18 +281,18 @@ class UncoupledSolverMixin:
         return first_step
 
     def _first_step_failed_sc(self, tag, first_step, err):
-        """Handle a failed Eq. (6) first step: re-raise if
-        ``first_step='eq6'``, otherwise warn and fall back to 'skip'.
+        """Handle a failed first step (Saarelma et al. 2023 Eq. 16): raise RuntimeError if
+        ``first_step='eq6'``, otherwise warn, record 'skip' and return False.
         """
         msg = (
-            f"[{tag}] the first step (Eq. 6, eq6_form="
+            f"[{tag}] the first step (Saarelma et al. 2023 Eq. 16, eq6_form="
             f"{getattr(self, 'eq6_form', '?')!r}) has no usable solution "
-            f"for this case: {err}.  Eq. (6) is a positive-feedback "
+            f"for this case: {err}.  Eq. 16 is a positive-feedback "
             "amplifier and admits no profile reaching n_e(0) = ne_x0 when "
             "the inner-boundary gradient, the pedestal width, or the "
             "D_ped shape make the amplification exp(int C_A6 N dxi) too "
-            "large.  Remedies: first_step='skip' (start the Eq. 7 Picard "
-            "loop from the initial guess, which is all Saarelma et al. "
+            "large.  Remedies: first_step='skip' (start the Eq. 15 Picard "
+            "loop from the initial guess, which is all Saarelma et al. 2023 "
             "use Eq. 16 for), a shallower dne_dx_bc, or an inner "
             "boundary closer to the separatrix."
         )
@@ -298,14 +301,15 @@ class UncoupledSolverMixin:
         import warnings
         warnings.warn(msg + "  Falling back to first_step='skip'.",
                       RuntimeWarning, stacklevel=3)
-        self.first_step_used = "skip (Eq. 6 failed)"
+        self.first_step_used = "skip (Eq. 16 failed)"
         return False
 
     def _record_picard_sc(self, tag, converged, n_it, history,
                           picard_max_it, picard_relax, picard_rtol,
                           picard_gate_mode="average",
                           D_TG_treatment="implicit"):
-        """Store ``picard_info`` / ``kbm_info`` and raise if diverged."""
+        """Store ``picard_info`` and ``kbm_info``; raise RuntimeError (with a
+        KBM-gate diagnosis) if the loop did not converge."""
         self.picard_info = {
             "converged": converged,
             "iterations": n_it,
@@ -334,7 +338,7 @@ class UncoupledSolverMixin:
                 f"[{tag}] Picard loop did not converge in {picard_max_it} "
                 f"iterations (last |dne|_rel = {last:.3e})"
             )
-            # Diagnose a KBM gate limit cycle (alpha_bar straddles alpha_crit).
+            # KBM gate limit cycle: alpha_bar straddles alpha_crit
             gates = [h["kbm_gate_on"] for h in history[-6:]]
             if len(set(gates)) > 1:
                 a_lo = min(h["alpha_bar"] for h in history[-6:])
@@ -353,10 +357,6 @@ class UncoupledSolverMixin:
                     "picard_relax < 1"
                 )
             raise RuntimeError(msg + ".")
-
-    # ------------------------------------------------------------------
-    # Solver
-    # ------------------------------------------------------------------
 
     def solve_uncoupled(self,
                         x_res=40,
@@ -384,22 +384,59 @@ class UncoupledSolverMixin:
                         ivp_atol=1e-10,
                         reuse_setup=True,
                         verbose=None):
-        """Implicit scipy solver: an Eq. (6) first step, then Picard
-        iteration of Eq. (7) with E(x) and D_KBM frozen from the previous
-        iterate. ``eq7_form="paper"`` solves Saarelma Eq. 15 exactly as
-        printed (dimensionally inconsistent; see _check_eq7_form_sc).
-        ``D_TG_treatment="picard"`` also freezes D_TG = C_ETG/n_e
-        from the previous iterate, so all of D_ped is fixed per iteration and
-        only the explicit n_e factors of Eq. (7) are solved self-consistently
-        (the default "implicit" keeps C_ETG/n_e inside the BVP/IVP).
-        ``picard_relax`` is a float or a per-iteration schedule
-        ``[(it_start, relax), ...]`` (see bc_ig_helpers.check_picard_relax).
-        ``ne_grad_bc_loc="inner"`` is a BVP solved with
-        ``solve_bvp`` (``bvp_tol``, ``bvp_max_nodes``); ``"outer"`` puts
-        both conditions at the separatrix, so it is an IVP integrated inward
-        with ``solve_ivp`` (``ivp_method``, ``ivp_rtol``, ``ivp_atol``).
-        Parameters are documented in docs/solver_1d_documentation.tex;
-        returns the common result dict.
+        """Solve the uncoupled (n_e only) Saarelma-Connor model in non-dimensional form.
+
+        An optional first step solves Saarelma et al. 2023 Eq. 16 (no CX) for a
+        starting profile; Picard iterations then solve the full Eq. 15 with the FC kernel E(x)
+        and D_KBM frozen from the previous iterate, until the relative n_e
+        change is below ``picard_rtol``. The neutrals are recovered from the
+        converged n_e (_post_solve_neutrals_sc).
+
+        Parameters
+        ----------
+        x_res : int
+            Number of grid points on [x_inner, 0].
+        free_params : dict or None
+            Passed to apply_free_params.
+        ne_grad_bc_loc : {"inner", "outer"}
+            "inner" is a BVP (solve_bvp: ``bvp_tol``, ``bvp_max_nodes``);
+            "outer" puts both conditions at the separatrix and integrates
+            inward (solve_ivp: ``ivp_method``, ``ivp_rtol``, ``ivp_atol``).
+        dne_method, dne_dx_bc, tau_par
+            Neumann value, see bc_ig_helpers.resolve_ne_bcs ("Saarelma2023"
+            is refreshed every Picard iteration).
+        dne_dx_neginf : float or None
+            Integration constant dn_e/dx(x=-inf) (m^-4), see
+            bc_ig_helpers.resolve_integration_constant.
+        initial_guess, tanh_center, x_pwg
+            n_e initial guess, see bc_ig_helpers.build_ne_initial_guess.
+        eq6_form, eq7_form : {'complete', 'paper'}
+            'paper' uses Saarelma et al. 2023 Eqs. 16 / 15 as printed (much stiffer).
+        first_step : {'auto', 'eq6', 'skip'}
+            'auto' falls back to 'skip' if the Eq. 16 step fails; 'eq6' raises.
+        picard_max_it, picard_rtol : int, float
+            Picard iteration limit and tolerance.
+        picard_relax : float or list
+            Relaxation of E and D_KBM, see bc_ig_helpers.check_picard_relax.
+        picard_gate_mode : {'average', 'steep_grad'}
+            KBM gate window, see calc_D_KBM_average_sc.
+        D_TG_treatment : {'implicit', 'picard'}
+            'picard' also freezes D_TG = C_ETG / n_e from the previous
+            iterate; 'implicit' keeps it inside the BVP/IVP.
+        reuse_setup : bool
+            False rebuilds the coefficient grids.
+        verbose : bool or None
+            None uses ``self.verbose``.
+
+        Returns
+        -------
+        dict
+            The common result dict (see _build_result_dict).
+
+        Raises
+        ------
+        RuntimeError
+            If a solve fails or the Picard loop does not converge.
         """
         v = self.verbose if verbose is None else bool(verbose)
         picard_gate_mode = str(picard_gate_mode).lower()
@@ -424,7 +461,7 @@ class UncoupledSolverMixin:
                               force=not reuse_setup)
         L = self._L_sc
         n0 = self._n0_sc
-        # Only the two conditions belonging to ne_grad_bc_loc are looked up.
+        # Only the condition belonging to ne_grad_bc_loc and ne_x0 are looked up.
         nebcs = bcig.resolve_ne_bcs(
             self, ne_grad_bc_loc,
             dne_method=dne_method,
@@ -433,15 +470,13 @@ class UncoupledSolverMixin:
             require_negative_slope=True,
         )
         self.ne_bcs = nebcs
-        # Saarelma's constant of integration C in the source term
-        # (N' - N'_in).  NOT a boundary condition -- see bc_ig_helpers --
-        # so it keeps the pedestal-top slope in both pathways.
+        # Integration constant C of the (N' - N'_in) source term (not a BC)
         dne_dx_C = bcig.resolve_integration_constant(
             self, dne_dx_neginf=dne_dx_neginf,
         )
         dN_in = (L / n0) * dne_dx_C
 
-        # Frozen equilibrium interpolators (SI, functions of x).
+        # Equilibrium interpolators, functions of x (m)
         def _mk(arr):
             return interp1d(self.x_init, arr, kind='linear',
                             bounds_error=False, fill_value='extrapolate')
@@ -454,7 +489,7 @@ class UncoupledSolverMixin:
         fCX_x = _mk(self.fCX)
         Vfc = abs(self.V_FC)
 
-        # Non-dimensional solver grid and initial guess.
+        # Non-dimensional grid and initial guess
         xi_grid = np.linspace(-1.0, 0.0, int(x_res))
         x_grid = L * xi_grid
         ne_init = bcig.build_ne_initial_guess(
@@ -464,16 +499,14 @@ class UncoupledSolverMixin:
         )
         self.ne_init = ne_init
 
-        # KBM diffusivity from the initial guess for the first step.
-        # dne_method="Saarelma2023" also takes D_SOL from it; both are
-        # refreshed from the previous iterate on every Picard iteration.
+        # D_KBM (and a "Saarelma2023" Neumann value) from the initial guess
         self.calc_D_KBM_average_sc(ne_init, x_grid,
                                    gate_mode=picard_gate_mode)
         D_KBM_frozen = self._D_KBM.copy()
         bcig.resolve_saarelma2023_neumann(self, nebcs, self.x_init,
                                           D_KBM_frozen,
                                           require_negative_slope=True)
-        dN_bc = (L / n0) * nebcs.dne_dx        # non-dim Neumann value
+        dN_bc = (L / n0) * nebcs.dne_dx
 
         if v:
             print(nebcs.describe(prefix="[sc scipy] "))
@@ -484,9 +517,8 @@ class UncoupledSolverMixin:
                   f"[D]_0 = {self._D0_sc:.4e} m^2/s")
 
         def _build_f_interp(D_KBM_xinit):
-            """PCHIP interpolators for f0 = g (D_NEO + D_KBM), f1 = g C_ETG and
-            their analytic x-derivatives.
-            """
+            """PCHIP interpolators of f0 = g (D_NEO + D_KBM) and f1 = g C_ETG
+            and their x-derivatives."""
             f0_arr = self.gradr2_fsa * (self.D_NEO + D_KBM_xinit)
             f1_arr = self.gradr2_fsa * self.C_ETG
             f0_spl = PchipInterpolator(self.x_init, f0_arr, extrapolate=True)
@@ -495,9 +527,7 @@ class UncoupledSolverMixin:
                     f1_spl.derivative())
 
         def _frozen_tg(N_g, dN_g, f1_x, df1_x):
-            """<|grad r|^2> D_TG = f1/(n0 N) and its x-derivative on x_grid,
-            from an iterate (N, dN/dxi) given on x_grid.
-            """
+            """h = g D_TG = f1 / (n0 N) and dh/dx on x_grid, from (N, dN/dxi) on x_grid."""
             N_g = np.maximum(N_g, 1e-8)
             f1 = f1_x(x_grid)
             h = f1 / (n0 * N_g)
@@ -506,17 +536,14 @@ class UncoupledSolverMixin:
             return h, dh
 
         def _tg_interp(h, dh):
-            """(h_x, dh_x) for _conductance: a C^1 cubic Hermite interpolant
-            of the nodal values and x-derivatives of h on x_grid.
-            """
+            """Cubic Hermite interpolant of h and its derivative, for _conductance."""
             h_spl = CubicHermiteSpline(x_grid, h, dh)
             return h_spl, h_spl.derivative()
 
         def _conductance(xi, N, f0_x, f1_x, df0_x, df1_x, tg=None):
-            """Return x, f, C_K and C_N at (xi, N), flooring N where it appears
-            in a denominator.  With ``tg = (h_x, dh_x)`` the ETG part
-            h = <|grad r|^2> D_TG is frozen (D_TG_treatment="picard"), so f
-            does not depend on N and C_N = 0.
+            """Return x, F = g D_ped (m^2/s), C_K = L F'/F and C_N at (xi, N), with
+            N floored at 1e-8. With ``tg`` (D_TG_treatment="picard") the ETG
+            part is frozen, so F does not depend on N and C_N = 0.
             """
             x = L * xi
             if tg is not None:
@@ -526,7 +553,7 @@ class UncoupledSolverMixin:
                 return x, F, C_K, 0.0
             N_safe = np.maximum(N, 1e-8)
             f1 = f1_x(x)
-            F = f0_x(x) + f1 / (n0 * N_safe)  # = <|grad r|^2> D_ped, m^2/s
+            F = f0_x(x) + f1 / (n0 * N_safe)
             C_K = (L / F) * (df0_x(x) + df1_x(x) / (n0 * N_safe))
             C_N = f1 / (n0 * (N_safe ** 2) * F)
             return x, F, C_K, C_N
@@ -538,10 +565,8 @@ class UncoupledSolverMixin:
             ])
 
         def _solve(ode, Y_guess):
-            """Inner Neumann: BVP via solve_bvp.  Outer: both conditions at the
-            separatrix (Saarelma Sec. 2.3), N(0) = 1 and N'(0) = N'_bc, so
-            integrate the IVP inward from xi = 0 with solve_ivp.
-            """
+            """One solve: solve_bvp ("inner": N'(-1) = N'_bc, N(0) = 1) or, for
+            "outer", an IVP from the separatrix with N(0) = 1, N'(0) = N'_bc."""
             if ne_grad_bc_loc == "inner":
                 return solve_bvp(ode, bc, xi_grid, Y_guess,
                                  tol=bvp_tol, max_nodes=int(bvp_max_nodes),
@@ -551,17 +576,13 @@ class UncoupledSolverMixin:
                 rtol=ivp_rtol, atol=ivp_atol,
             )
 
-        # --------------------------------------------------------------
-        # Step 1: no-CX first step (report Eq. 6 / Saarelma Eq. 16),
-        # with D_KBM frozen from the initial guess (computed above).
-        # --------------------------------------------------------------
+        # ---- Step 1: Saarelma et al. 2023 Eq. 16 (no CX), D_KBM from the initial guess
         f0_x, f1_x, df0_x, df1_x = _build_f_interp(D_KBM_frozen)
 
         dne_guess = np.gradient(ne_init, x_grid)
         Y_guess = np.vstack([ne_init / n0, dne_guess * (L / n0)])
 
-        # D_TG_treatment="picard": D_TG = C_ETG/n_e frozen from the initial
-        # guess for the first step, then refreshed like D_KBM.
+        # D_TG_treatment="picard": D_TG frozen from the initial guess
         tg = None
         h_frozen = dh_frozen = None
         if D_TG_treatment == "picard":
@@ -577,13 +598,10 @@ class UncoupledSolverMixin:
             Si = Si_x(x)
             Scx = Scx_x(x)
             if eq6_form == "paper":
-                # Eq. 6 as printed: the RHS D_ped cancels the <|grad r|^2>
-                # D_ped of the transport operator, leaving 1/<|grad r|^2>.
-                # Exactly as printed: (S_i + S_CX)/[V_FC], no f_FC.
+                # Saarelma et al. 2023 Eq. 16 as printed
                 C_A6 = n0 * L * (Si + Scx) / (g_x(x) * Vfc)
             else:
-                # Eq. (16-full): <|grad r|^2> D_ped kept on both sides
-                # (cancels exactly), shape factor 1 + S_CX/(2 S_i) kept.
+                # Complete form, with the shape factor 1 + S_CX/(2 S_i)
                 C_A6 = (n0 * L * (Si + Scx)
                         / ((1.0 + 0.5 * Scx / Si) * Vfc * fFC_x(x)))
             d2N = C_A6 * N * (dN - dN_in) - C_K * dN + C_N * dN ** 2
@@ -596,10 +614,7 @@ class UncoupledSolverMixin:
             if not sol.success:
                 err = RuntimeError(sol.message)
             elif sol.y[0].min() <= 0.0:
-                # A "converged" collapsed profile is not a usable start:
-                # Eq. 6 can be satisfied by a density that crosses zero
-                # inside the pedestal, which no Eq. 7 iterate can recover
-                # from (and which is unphysical anyway).
+                # A profile that crosses zero is not a usable start
                 err = RuntimeError(
                     f"the solution is not positive (min n_e = "
                     f"{n0 * sol.y[0].min():.3e} m^-3)"
@@ -610,26 +625,22 @@ class UncoupledSolverMixin:
             else:
                 self.sol_first = sol
                 if v:
-                    print(f"[sc scipy] first step (Eq. 6) converged, "
+                    print(f"[sc scipy] first step (Saarelma et al. 2023 Eq. 16) converged, "
                           f"alpha_bar(guess) = {self.alpha_bar_ped:.4f}, "
                           f"KBM {'ON' if self.kbm_gate_on else 'OFF'}")
 
-        # State carried between Picard iterations: the previous iterate on
-        # its own (possibly adapted) grid.  Without step 1 that is simply
-        # the initial guess on the uniform grid.
+        # Previous iterate on its own grid (the initial guess without step 1)
         if sol is None:
             x_prev = x_grid
             N_prev, dN_prev = Y_guess
             if v:
-                print("[sc scipy] first step skipped; the Eq. 7 Picard loop "
+                print("[sc scipy] first step skipped; the Saarelma et al. 2023 Eq. 15 Picard loop "
                       f"starts from initial_guess={initial_guess!r}")
         else:
             x_prev = L * sol.x
             N_prev, dN_prev = sol.y[0], sol.y[1]
 
-        # --------------------------------------------------------------
-        # Step 2: Picard iterations of the full Eq. (7).
-        # --------------------------------------------------------------
+        # ---- Step 2: Picard iterations of Saarelma et al. 2023 Eq. 15
         picard_history = []
         picard_converged = False
         n_picard = 0
@@ -640,12 +651,9 @@ class UncoupledSolverMixin:
             n_picard = it
             relax = relax_at(it)
 
-            # Previous iterate in SI on its (possibly adapted) grid.
             ne_prev = n0 * N_prev
 
-            # Refreeze E(x) and D_KBM (averaged-alpha gate) from the
-            # previous iterate, with optional under-relaxation -- mirrors
-            # solve_coupled's Picard loop.
+            # Refreeze E(x) and D_KBM from the previous iterate, relaxed
             E_new = np.interp(
                 x_grid, x_prev, self._exp_kernel_sc(ne_prev, x_prev)
             )
@@ -668,9 +676,7 @@ class UncoupledSolverMixin:
             self._D_KBM = D_KBM_frozen
             f0_x, f1_x, df0_x, df1_x = _build_f_interp(D_KBM_frozen)
 
-            # Previous iterate on the uniform grid: the warm start for
-            # solve_bvp (the IVP needs no guess) and, for
-            # D_TG_treatment="picard", the n_e that D_TG is frozen from.
+            # Previous iterate on x_grid: warm start, and D_TG source for "picard"
             N_guess = np.interp(x_grid, x_prev, N_prev)
             dN_guess = np.interp(x_grid, x_prev, dN_prev)
             if D_TG_treatment == "picard":
@@ -681,9 +687,7 @@ class UncoupledSolverMixin:
                              + (1.0 - relax) * dh_frozen)
                 tg = _tg_interp(h_frozen, dh_frozen)
 
-            # dne_method="Saarelma2023": D_SOL = D_ped(0) depends on D_KBM,
-            # so refresh the separatrix Neumann value with it (bc / _solve
-            # read dN_bc at call time).  A no-op for the other methods.
+            # Refresh a "Saarelma2023" Neumann value with the new D_KBM
             bcig.resolve_saarelma2023_neumann(self, nebcs, self.x_init,
                                               D_KBM_frozen,
                                               require_negative_slope=True)
@@ -702,12 +706,7 @@ class UncoupledSolverMixin:
                     (Si + 0.5 * Scx) / (Si + Scx)
                 )
                 if eq7_form == "paper":
-                    # Saarelma Eq. 15 exactly as printed: -D_ped (n_e' -
-                    # n_e'_in) inside the bracket, so the D_ped cancels the
-                    # <|grad r|^2> D_ped of the transport operator, leaving
-                    # 1/<|grad r|^2>, and there is no 1/(|V_CX| f_CX).  This
-                    # is dimensionally inconsistent (C_A carries m/s): it is
-                    # evaluated in SI, i.e. implicitly divided by 1 m/s.
+                    # Saarelma et al. 2023 Eq. 15 as printed (dimensionally inconsistent, evaluated in SI)
                     C_A = n0 * L * Si / g_x(x)
                 else:
                     C_A = n0 * L * Si / (Vcx * fCX)
@@ -738,8 +737,7 @@ class UncoupledSolverMixin:
                 "picard_relax": float(relax),
                 "D_sol": nebcs.D_sol,
                 "dne_dx_bc": float(nebcs.dne_dx),
-                # TEMP DEBUG: n_e that alpha_bar was computed from (input
-                # to this iteration), and this iteration's output, on x_grid
+                # n_e input to (alpha_bar from it) and output of this iteration
                 "x": x_grid.copy(),
                 "ne_in": ne_prev_on_grid.copy(),
                 "ne_out": ne_new_on_grid.copy(),
@@ -765,7 +763,7 @@ class UncoupledSolverMixin:
                                picard_gate_mode,
                                D_TG_treatment=D_TG_treatment)
 
-        # De-normalise and store.
+        # Store the solution
         self.hat_x_sol = sol.x.copy()
         self.hat_ne_sol = sol.y[0].copy()
         self.x_sol = L * sol.x
@@ -773,8 +771,7 @@ class UncoupledSolverMixin:
         self.dne_dx_sol = (n0 / L) * sol.y[1]
         self.E_sol = np.interp(self.x_sol, x_grid, E_frozen)
         self.sol = sol
-        # D_TG used in the last solve (frozen from the previous iterate), on
-        # x_grid; None for D_TG_treatment="implicit".
+        # D_TG of the last solve on x_grid; None for "implicit"
         self.D_TG_frozen = (None if h_frozen is None
                             else h_frozen / g_x(x_grid))
 

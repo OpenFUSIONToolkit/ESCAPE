@@ -15,25 +15,25 @@ EPEDNN_REV = "98351611d7ae2629fdef1e95b63ecad7824a8096"
 
 
 def load_epednn_model(model='EPED1'):
-    """Load an EPEDNN model and return it.
+    """Load an EPEDNN model.
+
+    'EPED1' is the Julia EPEDNN.jl network, called through juliacall
+    (``pip install -e ".[eped1]"``); the first call downloads Julia,
+    EPEDNN.jl and its dependencies. 'EPED_SPARC' and 'EPED_SCOPING' are the
+    TensorFlow models of the vendored dependencies/epednn_mit package.
 
     Parameters
     ----------
-    model : str
-        'EPED1' (Julia EPEDNN.jl, through juliacall), 'EPED_SPARC' or
-        'EPED_SCOPING' (epednn_mit, TensorFlow)
+    model : {'EPED1', 'EPED_SPARC', 'EPED_SCOPING'}
+        Model to load.
 
     Returns
     -------
-    The model object that feed_epednn uses as self.epednn_model.
+    object
+        The model, used by feed_epednn as ``self.epednn_model``.
     """
     if model == 'EPED1':
-        # Julia EPEDNN.jl, called through juliacall. Setup for a new user:
-        #     pip install -e ".[eped1]"      # installs juliacall + juliapkg
-        # The first call downloads Julia (if needed), EPEDNN.jl and its Julia
-        # dependencies into an environment juliapkg keeps inside the Python
-        # environment, so no Julia install or Project.toml is needed. If the
-        # registry download fails (e.g. offline), clone it by hand:
+        # If the registry download fails (e.g. offline), clone it by hand:
         #     git clone --depth 1 https://github.com/JuliaRegistries/General.git ~/.julia/registries/General
         import juliapkg
 
@@ -43,20 +43,18 @@ def load_epednn_model(model='EPED1'):
             url=EPEDNN_URL,
             rev=EPEDNN_REV,
         )
-        juliapkg.resolve() # install Julia and EPEDNN's dependencies if missing
+        juliapkg.resolve()
 
         from juliacall import Main as jl
         jl.seval('using EPEDNN')
 
-        # Load the pre-trained EPED1 neural network (EPEDNN.loadmodelonce)
         return jl.EPEDNN.loadmodelonce("EPED1NNmodel.bson")
     elif model in ('EPED_SPARC', 'EPED_SCOPING'):
-        # Vendored package lives at dependencies/epednn_mit/src/epednn_mit/;
-        # it is not installed into the env by default, so put src/ on sys.path.
+        # epednn_mit is not installed into the env, so put its src/ on sys.path
         import sys
         import importlib
         from pathlib import Path
-        epednn_root = Path(__file__).resolve().parents[3] / "dependencies" / "epednn_mit" # ESCAPE root (src/escape/epednn/..)
+        epednn_root = Path(__file__).resolve().parents[3] / "dependencies" / "epednn_mit"
         epednn_src = epednn_root / "src"
         if not epednn_src.is_dir():
             raise FileNotFoundError(
@@ -65,7 +63,6 @@ def load_epednn_model(model='EPED1'):
             )
         if str(epednn_src) not in sys.path:
             sys.path.insert(0, str(epednn_src))
-        # The two model families share a layout, so select the subpackage by name.
         subpkg = {'EPED_SPARC': 'sparc', 'EPED_SCOPING': 'scoping'}[model]
         weights_dir = epednn_src / "epednn_mit" / "models" / subpkg
         if not weights_dir.is_dir():
@@ -86,26 +83,25 @@ def load_epednn_model(model='EPED1'):
 
 
 class epednn_class:
-    """Mixin adding the EPEDNN methods
+    """Mixin adding the EPEDNN methods (beta_N and the EPEDNN call) to the ESCAPE state.
     """
     def calc_volavgP(self,pres_gfile=False):
-        """Calculate the volume-averaged pressure
+        """Volume-averaged pressure over psi_N_pres.
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
-        pres_gfile : boolean
-            if True, use the pressure from the g-file
+        pres_gfile : bool
+            True uses the g-file pressure; False uses
+            p = (fd n_i T_i + n_e T_e) e from the kinetic profiles (Pa).
 
         Sets
         ----
-        self.volavgP : float
-            Volume-averaged pressure (same units as self.pres).
+        volavgP : float
+            Volume-averaged pressure (Pa, or the g-file pressure units).
         """
 
         psi_N_plasma = self.psi_N_pres
-        if pres_gfile: 
+        if pres_gfile:
             pressure = self.eq['pres'][1:]
         else:
             n_i_pres = interp1d(self.psi_ni_eval,self.n_i, kind='linear', bounds_error=False, fill_value='extrapolate')(psi_N_plasma)
@@ -113,27 +109,28 @@ class epednn_class:
             T_i_pres = interp1d(self.psi_Ti_eval,self.T_i, kind='linear', bounds_error=False, fill_value='extrapolate')(psi_N_plasma) * 1e3 # keV -> eV
             T_e_pres = interp1d(self.psi_Te_eval,self.T_e, kind='linear', bounds_error=False, fill_value='extrapolate')(psi_N_plasma) * 1e3 # keV -> eV
 
-            fd = dilution_factor(self.impurity_dilution, self.Z_eff, self.Z_i) # (n_i + n_imp) / n_e
+            fd = dilution_factor(self.impurity_dilution, self.Z_eff, self.Z_i)
             pressure = (fd * n_i_pres * T_i_pres + n_e_pres * T_e_pres) * constants.e # Pa
 
-        # Volume average the pressure
         V_full_plasma = interp1d(self.psi_N_pres, self.V_plasma, kind='linear', bounds_error=False, fill_value='extrapolate')(psi_N_plasma)
         dV_dpsi = np.gradient(V_full_plasma, psi_N_plasma)
         self.volavgP = (simpson(pressure * dV_dpsi, psi_N_plasma)
                         / simpson(dV_dpsi, psi_N_plasma))
-                
+
     def calc_betan(self,pres_gfile=False):
-        """Calculate the normalized beta
+        """Normalized beta, beta_N = 100 beta_t a |B_t| / |I_p| (I_p in MA).
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
+        pres_gfile : bool
+            Passed to calc_volavgP.
 
         Sets
-        -------
-        self.Betan : float
-            Normalized beta, dimensionless
+        ----
+        betat : float
+            Toroidal beta, volavgP / (B_t^2 / 2 mu0).
+        betan : ndarray, shape (1,)
+            Normalized beta.
         """
 
         self.calc_volavgP(pres_gfile)
@@ -153,23 +150,22 @@ class epednn_class:
         self.betan = 100 * betat * (self.a * abs(self.bt) / abs(self.Ip))
 
     def setup_epednn(self, model='EPED1', epednn_model=None):
-        """Setup the EPEDNN model with quantities from the Saarelma-Connor setup
+        """Load (or attach) the EPEDNN model and compute the on-axis toroidal field.
 
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
         model : str
-            EPEDNN model name, loaded with load_epednn_model if epednn_model is None
+            EPEDNN model name, loaded with load_epednn_model if
+            ``epednn_model`` is None.
         epednn_model : object or None
-            An already loaded model of the type that model names. If given, nothing is loaded.
+            An already loaded model of the type ``model`` names.
 
-        Returns
-        -------
-        pedestal_pressure : float
-            Pedestal pressure (MPa)
-        pedestal_width : float
-            Pedestal width (normalized poloidal flux)
+        Sets
+        ----
+        epednn_model : object
+            The model.
+        bt : ndarray, shape (1,)
+            Toroidal field at the magnetic axis (T).
         """
 
         print("Setting up EPEDNN...")
@@ -182,18 +178,36 @@ class epednn_class:
         self.bt = np.array(self.calc_B(self.eq['raxis'],self.eq['zaxis'])[1][2])
 
     def feed_epednn(self, model='EPED1', pres_gfile=False, ne_ped_h=None, psin_ped=None, betan_scale=None):
-        """Run the EPEDNN model
-        
-        parameters
-        ____________________________________________
-        ne_ped_h : float
-        specify if you want to manually specify the pedestal height (likely only for testing)
+        """Run EPEDNN for the pedestal pressure and width.
 
-        psin_ped : float
-        specify if you want to manually specify the pedestal height using the pedestal width
+        Inputs are the equilibrium shape, I_p, B_t, beta_N, M_eff, Z_eff and
+        the pedestal density neped, which is either given or read off n_e at
+        psi_N = 1 - psin_ped. EPED_SCOPING also uses T_e,sep, Greenwald
+        fraction, q* and n_e,sep / neped derived from these.
+
+        Parameters
+        ----------
+        model : {'EPED1', 'EPED_SPARC', 'EPED_SCOPING'}
+            How to call ``self.epednn_model``.
+        pres_gfile : bool
+            Passed to calc_betan.
+        ne_ped_h : float or None
+            Pedestal density (m^-3); takes precedence over ``psin_ped``.
+        psin_ped : float or None
+            Pedestal width in psi_N; neped is n_e at psi_N = 1 - psin_ped.
+        betan_scale : float or None
+            Factor applied to beta_N before the call.
+
+        Returns
+        -------
+        pedestal_pressure : float
+            Pedestal pressure (MPa).
+        pedestal_width : float
+            Pedestal width (psi_N).
+        betan : ndarray, shape (1,)
+            Normalized beta given to EPEDNN.
         """
-        
-        # Define inputs in Python
+
         if ne_ped_h is not None:
             self.ne_ped_h = ne_ped_h
         elif psin_ped is not None:
@@ -203,9 +217,10 @@ class epednn_class:
 
         self.calc_betan(pres_gfile)
         if betan_scale is not None:
-            self.betan = self.betan * betan_scale 
+            self.betan = self.betan * betan_scale
         print(f'betan: {self.betan}')
 
+        # a, r (m); bt (T); ip (MA); m = 2.0 (D) or 2.5 (D-T); neped (1e19 m^-3)
         inputs = {
             "a": float(self.a),           # Minor radius (m)
             "betan": float(self.betan[0]),       # Normalized beta
@@ -220,27 +235,24 @@ class epednn_class:
         }
 
         if model == 'EPED1':
-            # Call the Julia model using the Python inputs
-            # We pass the inputs into the Julia function, along with the keyword arguments
             solution = self.epednn_model(
-                inputs["a"], 
-                inputs["betan"], 
-                inputs["bt"], 
+                inputs["a"],
+                inputs["betan"],
+                inputs["bt"],
                 inputs["delta"],
-                inputs["ip"], 
-                inputs["kappa"], 
-                inputs["m"], 
+                inputs["ip"],
+                inputs["kappa"],
+                inputs["m"],
                 inputs["neped"],
-                inputs["r"], 
+                inputs["r"],
                 inputs["zeffped"],
-                only_powerlaw=False,        # Set to True if you only want the scaling law
-                warn_nn_train_bounds=True   # Warns if inputs are outside the training data. Good for debugging
+                only_powerlaw=False,
+                warn_nn_train_bounds=True
             )
 
-            # Extract the results back into Python
-            # The solution structure has pressure and width for different modes (GH, G, H)
-            self.pedestal_pressure = solution.pressure.GH.H  # in MPa
-            self.pedestal_width = solution.width.GH.H        # in normalized poloidal flux
+            # GH.H: pressure (MPa) and width (psi_N)
+            self.pedestal_pressure = solution.pressure.GH.H
+            self.pedestal_width = solution.width.GH.H
 
         elif model == 'EPED_SPARC':
             ''' Training dataset was on (in order of input position from the EPEDNN_MIT README): 
@@ -263,22 +275,22 @@ class epednn_class:
             if (inputs["r"] - 1.85 < 1e-3) and (inputs["r"] != 1.85):
                 print('Warning: r is close to 1.85, setting r to 1.85 or else EPEDNN behaves badly')
                 inputs["r"] = 1.85
-            
+
             x = np.atleast_2d([
-                inputs["ip"], 
-                inputs["bt"], 
-                inputs["r"], 
-                inputs["a"], 
-                inputs["kappa"], 
-                inputs["delta"], 
-                inputs["neped"], 
-                inputs["betan"], 
+                inputs["ip"],
+                inputs["bt"],
+                inputs["r"],
+                inputs["a"],
+                inputs["kappa"],
+                inputs["delta"],
+                inputs["neped"],
+                inputs["betan"],
                 inputs["zeffped"]
             ])
-            solution = self.epednn_model.predict(x)[0]  # [[ped_height, ped_width]]
+            solution = self.epednn_model.predict(x)[0]  # [ped_height (kPa), ped_width (psi_N)]
             print(solution)
-            self.pedestal_pressure = solution[0] / 1000     # in MPa -> kPa
-            self.pedestal_width = solution[1]              # in normalized poloidal flux
+            self.pedestal_pressure = solution[0] / 1000 # MPa
+            self.pedestal_width = solution[1]
 
         elif model == 'EPED_SCOPING':
             '''The minimum and maximum of the training dataset input ranges used to generate these models are below, in order of input position:
@@ -302,14 +314,14 @@ class epednn_class:
             shaping           = 0.5 * (1.0 + inputs['kappa']**2 * (1.0 + 2.0*inputs['delta']**2 - 1.2*inputs['delta']**3)) * (1.17 - 0.65*epsilon) / (1.0 - epsilon**2)**2
             inputs['fgped']   = inputs['neped'] * np.pi * inputs['a']**2 / (10.0 * inputs['ip'])
             inputs['qstar']   = 5.0 * inputs['a']**2 * inputs['bt'] * shaping / (inputs['r'] * inputs['ip'])
-            inputs['nsfrac']  = float(self.n_e[-1] / self.ne_ped_h) # n_e,sep / n_e,ped, both in m^-3 (nsfrac must be dimensionless)
+            inputs['nsfrac']  = float(self.n_e[-1] / self.ne_ped_h)
 
             x = np.atleast_2d([
-                inputs["a"], 
+                inputs["a"],
                 inputs["aspect"],
                 inputs["kappa"],
                 inputs["delta"],
-                inputs["bt"], 
+                inputs["bt"],
                 inputs["qstar"],
                 inputs["betan"],
                 inputs["zeffped"],
@@ -317,10 +329,10 @@ class epednn_class:
                 inputs["nsfrac"],
                 inputs["tesep"]
             ])
-            solution = self.epednn_model.predict(x)[0]  # [[ped_height, ped_width]]
+            solution = self.epednn_model.predict(x)[0]  # [ped_height (kPa), ped_width (psi_N)]
             print(solution)
-            self.pedestal_pressure = solution[0] / 1000 # kPa -> MPa
-            self.pedestal_width = solution[1]           # normalized poloidal flux
+            self.pedestal_pressure = solution[0] / 1000 # MPa
+            self.pedestal_width = solution[1]
 
 
         return self.pedestal_pressure, self.pedestal_width, self.betan

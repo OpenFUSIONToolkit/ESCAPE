@@ -292,7 +292,7 @@ class ESCAPE_state:
                                bounds_error=False, fill_value=np.nan)
         self.r_miller = 0.5 * (self.r_psi + R_axis - psi_to_R_in(self.psi_pres)) # m
 
-        dr_dpsi = np.gradient(self.r_psi, self.psi_N_pres) # (m) / (dimensionless)
+        dr_dpsi = np.gradient(self.r_psi, self.psi_pres) # (m) / (flux units)
 
         self.gradr_fsa = np.zeros(n_psi)
         self.gradr2_fsa = np.zeros(n_psi)

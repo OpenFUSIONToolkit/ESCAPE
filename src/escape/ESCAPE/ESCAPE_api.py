@@ -7,12 +7,11 @@ from escape.ESCAPE.ESCAPE_state import ESCAPE_state
 
 
 class ESCAPE(ESCAPE_state, saarelma_connor, epednn_class):
-    """
-    Built once through the shared ``__init__`` of
-    :class:`~escape.ESCAPE_state`;
+    """ESCAPE state with the Saarelma-Connor solvers and the EPEDNN interface.
 
-    The mixin order is arbitrary -- the three classes share no attribute
-    names, so the MRO never has to choose between them.
+    Constructed through :class:`~escape.ESCAPE.ESCAPE_state.ESCAPE_state`'s
+    ``__init__`` (equilibrium, profiles and flags); the Saarelma-Connor and
+    EPEDNN mixins add methods only and have no constructor of their own.
     """
 
 __all__ = ['ESCAPE']

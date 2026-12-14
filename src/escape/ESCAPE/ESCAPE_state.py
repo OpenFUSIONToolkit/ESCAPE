@@ -9,64 +9,60 @@ from escape.helpers.impurity_dilution import dilution_factor
 
 
 class ESCAPE_state:
-    """
+    """Equilibrium, kinetic profiles, constants and flags of an ESCAPE run.
 
-    Description
-    ----------
-    Initialize and hold state information in ESCAPE model. State includes:
-    - All equilibrium information.
-    - Density profiles and corresponding psi_n grids.
-    - Temperature profiles and corresponding psi_n grids.
-    - Global ESCAPE constants.
-    - Global ESCAPE flags.
-
+    On construction the equilibrium geometry, flux-surface volumes/areas,
+    |B| on the R-Z grid and <|grad r|> quantities are computed, and the input
+    n_e profile is kept unchanged as ``n_e_input`` / ``psi_ne_input``.
 
     Parameters
     ----------
     Z_i : int
-        Z of ions
+        Main-ion charge.
     Z_eff : float
-        Effective charge
+        Effective charge.
     impurity_dilution : str or None
-        Impurity that dilutes the main ions: 'carbon' (C6+), or None for no
-        impurities. Sets the ion pressure n_i T_i -> fd n_e T_i, with fd from
-        helpers.impurity_dilution.dilution_factor
+        'carbon' (C6+) or None (no impurities); sets the ion pressure
+        n_i T_i -> fd n_e T_i with fd from helpers.impurity_dilution.dilution_factor.
     P_tot_e : float
-        Total heating power given to electrons (can be assumed to be half the total heating power according to S. Saarelma et al 2023 Nucl. Fusion 63 052002), will be read from TokTox, W
-    ne_x0 : float
-        m^-3, electron density at the separatrix (boundary condition)
+        Heating power to the electrons (W); about half the total heating
+        power (S. Saarelma et al 2023 Nucl. Fusion 63 052002).
+    ne_x0 : float or None
+        Separatrix n_e (m^-3); None takes the last point of the n_e profile.
     equil_params : dict
-        Dictionary of required equilibrium parameters
+        Equilibrium dictionary from read_eqdsk (see set_equil_params).
     kprof_params : dict
-        Dictionary of required kinetic profile parameters
+        Kinetic profiles (see set_kprof_params).
+    quasineutral_flag : bool
+        True sets n_i = n_e when n_i is not given.
     T_rat_flag : bool
-        True if the temperature ratio is given, False if the temperature ratio is to be calculated
+        True sets T_i = T_rat T_e when T_i is not given; False requires T_i.
     T_rat : float
-        Temperature ratio between ions and electrons, dimensionless
-        Ignored if T_rat_flag is False
-        Default is 1
+        T_i / T_e, used when T_rat_flag is True.
     pol_norm : bool
-        True if the poloidal flux is normalized by 2pi, False if the poloidal flux is not normalized by 2pi
-    species : string
-        Species of ions, currently supporting: D, D-T
+        True if the poloidal flux is not divided by 2 pi; COCOS 7 is False.
+    species : {'D', 'D-T'}
+        Main-ion species (effective mass 2.0 or 2.5).
+    regime_flag : str
+        Plasma regime, e.g. 'PT H-mode'.
     verbose : bool
-        True if verbose output is desired, False if verbose output is not desired
+        Verbose output.
     """
     def __init__(
         self,
-        Z_i = 1, # Z of ions
-        Z_eff = 1, # effective Z in plasma
-        impurity_dilution = None, # 'carbon' (C6+) or None (no impurities)
-        P_tot_e = None, # W, total heating power given to electrons (can be assumed to be half the total heating power according to S. Saarelma et al 2023 Nucl. Fusion 63 052002), will be read from TokTox
-        ne_x0 = None, # m^-3, electron density at the separatrix (boundary condition, default is to use from profiles)        
-        equil_params = None, # dictionary of required equilibrium parameters
-        kprof_params = None, # dictionary of required kinetic profile (density, temperature) parameters
+        Z_i = 1,
+        Z_eff = 1,
+        impurity_dilution = None,
+        P_tot_e = None,
+        ne_x0 = None,
+        equil_params = None,
+        kprof_params = None,
         quasineutral_flag = True,
-        T_rat_flag = True, # True if using a temperature ratio between ions and electrons, False if doing something else
+        T_rat_flag = True,
         T_rat = 1,
-        pol_norm = False, # True for when the poloidal flux is not normalized by 2pi. COCOS 7 convention is pol_norm=False, so poloidal flux is normalized by 2pi
-        species = 'D', # species of ions, currently supporting: D, D-T
-        regime_flag = 'PT H-mode', # regime of the plasma, currently supporting: 'PT H-mode', 'NT'
+        pol_norm = False,
+        species = 'D',
+        regime_flag = 'PT H-mode',
         verbose = False,
     ):
 
@@ -79,9 +75,10 @@ class ESCAPE_state:
         self.species = species
         self.quasineutral_flag = quasineutral_flag
 
-        # Other constants
-        self.E_FC = 3 * 1.60218e-19 # J, Energy of Franck-Condon neutrals as defined in Mahdavi M.A., Maingi R., Groebner R.J., Leonard A.W., Osborne T.H. and Porter G. 2003 Phys. Plasmas 10 3984 J
-        self.mu0 = 4 * np.pi * 10**-7 # N/A**2, vacuum magnetic permeability constant
+        # Constants (SI). E_FC: Franck-Condon neutral energy, 3 eV (Mahdavi et
+        # al 2003 Phys. Plasmas 10 3984); M_i: hydrogen mass
+        self.E_FC = 3 * 1.60218e-19
+        self.mu0 = 4 * np.pi * 10**-7
         self.P_tot_e = P_tot_e
         self.M_e = 9.109e-31 # kg, mass of electron
         self.M_i = 1.673e-27 # kg, mass of hydrogen nuclei
@@ -92,21 +89,18 @@ class ESCAPE_state:
         else:
             assert False, 'species must be D or D-T'
 
-        # Load in equilibrium and kinetic profile quantities
         self.set_equil_params(eq=equil_params)
         self.set_kprof_params(kprof_params=kprof_params)
-        # Unchanged copy of the input n_e profile: n_e boundary values are read
-        # off it (bc_ig_helpers), never off the n_e that ESCAPE_solve writes back
+        # Unchanged copy of the input n_e: n_e boundary values are read off it
+        # (bc_ig_helpers), never off the n_e that ESCAPE_solve writes back
         if hasattr(self, 'n_e'):
             self.n_e_input = np.array(self.n_e, dtype=float)
             self.psi_ne_input = np.array(self.psi_ne_eval, dtype=float)
-        
-        # Calculate the magnetic field at each RZ grid point, sets self.B
+
         R_grid, Z_grid = np.meshgrid(self.rgrid, self.zgrid)
         self.B, _ = self.calc_B(R_grid, Z_grid)
 
-        # calculate the flux surface-averaged |grad(r)| and |grad(r)|^2 and some other quantities like r_psi (outboard midplane minor radius for each flux surface)
-        self.calc_gradr() # only a function of geometry
+        self.calc_gradr()
 
         self.Z_i = Z_i
         self.Z_eff = Z_eff
@@ -115,7 +109,7 @@ class ESCAPE_state:
         self.e_i = Z_i * constants.e # C
         self.k_B = 1.38064852e-23 # J/K, Boltzmann constant
 
-        # Outer Dirichlet boundary condition for electrons
+        # Separatrix (Dirichlet) n_e
         if ne_x0 is None:
             self.ne_x0 = self.n_e[-1]
             self.ne_x0_manual = False
@@ -125,23 +119,22 @@ class ESCAPE_state:
 
 
     def find_boundary_points(self,eq):
-        """Find the top/bottom/inboard/outboard extrema of the separatrix.
+        """Find the top, bottom, outboard and inboard extrema of the separatrix.
+
+        Uses ``eq['rzout']`` if present, otherwise the psi = psibry contour of
+        ``eq['psirz']``.
 
         Parameters
         ----------
         eq : dict
-            Equilibrium dictionary returned by ``read_eqdsk``.  Must contain
-            keys: ``nr``, ``nz``, ``rleft``, ``rdim``, ``zmid``, ``zdim``,
-            ``psirz``, ``raxis``, ``zaxis``, ``psimag``, ``psibry``.
-            Optionally ``rzout`` (boundary R,Z points).
+            Equilibrium dictionary from read_eqdsk (``psirz``, ``psibry``, and
+            ``nr``, ``nz``, ``rleft``, ``rdim``, ``zmid``, ``zdim`` when there
+            is no ``rzout``).
 
         Returns
         -------
-        result : dict
-            ``'top'``      – ``(R, Z)`` of the upper boundary point
-            ``'bottom'``   – ``(R, Z)`` of the lower boundary point
-            ``'outboard'``  – ``(R, Z)`` of the outboard boundary point
-            ``'inboard'``   – ``(R, Z)`` of the inboard boundary point
+        dict
+            ``'top'``, ``'bottom'``, ``'outboard'``, ``'inboard'``: (R, Z) in m.
         """
 
         psi = eq['psirz']
@@ -178,15 +171,10 @@ class ESCAPE_state:
 
     @staticmethod
     def _select_core_contour(segs, R_axis, Z_axis, closure_tol=0.05):
-        """Pick the closed flux-surface contour that encloses the magnetic
-        axis from a list of matplotlib contour segments.
+        """Pick the longest closed contour segment that encloses the magnetic axis.
 
-        Previously the *longest* segment was used, but on double-null
-        (e.g. SPARC) or diverted equilibria a given psi level also produces
-        open SOL / divertor-leg / private-flux contours which can be longer
-        than the closed core surface.  Integrating over one of those open,
-        theta-folded curves silently corrupts the flux-surface average
-        (it even produced *negative* <|grad r|^2>).
+        On diverted or double-null equilibria a psi level also gives open SOL,
+        divertor-leg or private-flux segments, which must not be averaged over.
 
         Parameters
         ----------
@@ -195,15 +183,13 @@ class ESCAPE_state:
         R_axis, Z_axis : float
             Magnetic axis position (m).
         closure_tol : float
-            Segment counts as closed if the gap between its endpoints is
-            below ``closure_tol`` times its perimeter.
+            A segment is closed if its endpoint gap is below
+            ``closure_tol`` times its perimeter.
 
         Returns
         -------
-        seg : ndarray or None
-            The longest closed segment enclosing the axis, or None if no
-            segment qualifies (caller should treat the surface as invalid,
-            e.g. NaN + neighbour fill).
+        ndarray or None
+            The selected segment, or None if no segment qualifies.
         """
         candidates = []
         for s in segs:
@@ -214,9 +200,9 @@ class ESCAPE_state:
                 continue
             gap = np.hypot(s[0, 0] - s[-1, 0], s[0, 1] - s[-1, 1])
             if gap > closure_tol * perim:
-                continue  # open contour (SOL / divertor leg)
+                continue  # open contour
             if not _MplPath(s).contains_point((R_axis, Z_axis)):
-                continue  # closed but not around the axis (island etc.)
+                continue  # closed but not around the axis
             candidates.append(s)
         if not candidates:
             return None
@@ -224,27 +210,24 @@ class ESCAPE_state:
 
     @staticmethod
     def _sort_dedup_close_theta(theta_c, R_c, Z_c, min_dtheta=1e-12):
-        """Sort contour points by poloidal angle, drop near-duplicate
-        angles, and close the contour over a full 2*pi.
+        """Sort contour points by poloidal angle, drop near-duplicate angles,
+        and close the contour over 2 pi.
 
-        Near-duplicate angles (e.g. the coincident first/last vertices of
-        a closed matplotlib contour, or point clusters near an X-point)
-        create ~1e-16-wide intervals; Simpson's nonuniform weights blow up
-        on the huge interval-length ratios and amplify round-off into
-        O(1e-4) errors in the flux-surface average.
+        Near-duplicate angles make Simpson's nonuniform weights blow up, so
+        they are removed before integrating.
 
         Parameters
         ----------
         theta_c, R_c, Z_c : ndarray
-            Poloidal angle and contour coordinates (unsorted).
+            Poloidal angle (rad) and contour coordinates (m), unsorted.
         min_dtheta : float
-            Minimum allowed angular spacing between consecutive points.
+            Minimum angular spacing kept between consecutive points.
 
         Returns
         -------
         theta_c, R_c, Z_c : ndarray
             Sorted, deduplicated arrays with the closing point
-            (theta[0] + 2*pi, R[0], Z[0]) appended.
+            (theta[0] + 2 pi, R[0], Z[0]) appended.
         """
         idx = np.argsort(theta_c)
         theta_c, R_c, Z_c = theta_c[idx], R_c[idx], Z_c[idx]
@@ -252,8 +235,7 @@ class ESCAPE_state:
         keep = np.concatenate(([True], np.diff(theta_c) > min_dtheta))
         theta_c, R_c, Z_c = theta_c[keep], R_c[keep], Z_c[keep]
 
-        # Close the contour so the integral spans a full 2*pi; drop the
-        # last point first if it would duplicate the closing point.
+        # Drop the last point if it would duplicate the closing point
         if theta_c[0] + 2 * np.pi - theta_c[-1] <= min_dtheta:
             theta_c, R_c, Z_c = theta_c[:-1], R_c[:-1], Z_c[:-1]
         theta_c = np.append(theta_c, theta_c[0] + 2 * np.pi)
@@ -262,33 +244,24 @@ class ESCAPE_state:
         return theta_c, R_c, Z_c
 
     def calc_gradr(self):
-        """Compute <|grad(r)|> at each flux surface.
+        """Compute the minor radii, <|grad r|>, <|grad r|^2> and B_unit on psi_N_pres.
 
-        r is defined as the outboard-midplane minor radius for each flux
-        surface, making it a proper flux-surface label (one value per surface).
-        By the chain rule:
-            |grad(r)| = |dr/dpsi| * |grad(psi)|
-        This varies poloidally because |grad(psi)| is larger where flux
-        surfaces are compressed (inboard side) and smaller where they are
-        spread apart (outboard side).
-
-        The flux surface average is:
-            <|grad(r)|> = ∮ R² |grad(r)| dθ / ∮ R² dθ
+        r is the outboard-midplane minor radius of each flux surface, so
+        |grad r| = |dr/dpsi| |grad psi|, flux-surface averaged as
+        <A> = int R^2 A dtheta / int R^2 dtheta. Surfaces with no closed
+        contour are filled by linear extrapolation from valid neighbours.
 
         Sets
         ----
-        self.r_psi : ndarray, shape (n_psi,)
-            Outboard midplane minor radius for each flux surface (m).
-        self.r_miller : ndarray, shape (n_psi,)
+        r_psi : ndarray
+            Outboard-midplane minor radius of each flux surface (m).
+        r_miller : ndarray
             Miller minor radius (R_out - R_in)/2 at the axis height (m).
-        self.B_unit : ndarray, shape (n_psi,)
-            Effective field B_unit = (q/r) dpsi/dr, r = r_miller (T).
-        self.gradr_c : ndarray, shape (n_psi,)
-            |grad(r)| at each contour point on each flux surface.
-        self.gradr_fsa : ndarray, shape (n_psi,)
-            Flux-surface-averaged |grad(r)| at each psi_N_pres surface.
-        self.gradr2_fsa : ndarray, shape (n_psi,)
-            Flux-surface-averaged |grad(r)|^2 at each psi_N_pres surface.
+        gradr_fsa, gradr2_fsa : ndarray
+            <|grad r|> and <|grad r|^2>.
+        B_unit : ndarray
+            B_unit = (q/r) dpsi/dr with r = r_miller and psi per radian (T)
+            (Waltz and Miller 1999 Phys. Plasmas 6 4265).
         """
         R_axis = self.eq['raxis']
         Z_axis = self.eq['zaxis']
@@ -296,7 +269,7 @@ class ESCAPE_state:
         psi_spl = RectBivariateSpline(self.zgrid, self.rgrid, self.psi_RZ)
         n_psi = len(self.psi_N_pres)
 
-        # r(psi): find outboard midplane crossing for each flux surface
+        # r(psi): outboard midplane crossing of each flux surface
         R_out = np.linspace(R_axis, self.rgrid[-1], 500)
         Z_mid = np.full_like(R_out, Z_axis)
         psi_mid = psi_spl(Z_mid, R_out, grid=False)
@@ -308,8 +281,8 @@ class ESCAPE_state:
         for i, psi_val in enumerate(self.psi_pres):
             self.r_psi[i] = psi_to_R(psi_val) - R_axis
 
-        # Miller minor radius r = (R_out - R_in)/2 at the axis height: inboard
-        # midplane crossing, walking from the axis and stopping just outside the LCFS
+        # Inboard midplane crossing, walking from the axis and stopping just
+        # outside the LCFS
         R_in = np.linspace(R_axis, self.rgrid[0], 500)
         psi_in = psi_spl(np.full_like(R_in, Z_axis), R_in, grid=False)
         psiN_in = (psi_in - self.eq['psimag']) / (self.eq['psibry'] - self.eq['psimag'])
@@ -319,7 +292,7 @@ class ESCAPE_state:
                                bounds_error=False, fill_value=np.nan)
         self.r_miller = 0.5 * (self.r_psi + R_axis - psi_to_R_in(self.psi_pres)) # m
 
-        dr_dpsi = np.gradient(self.r_psi, self.psi_N_pres) # (m) / (dimensionless), change in r_midplane(psi_N) over psi_N
+        dr_dpsi = np.gradient(self.r_psi, self.psi_N_pres) # (m) / (dimensionless)
 
         self.gradr_fsa = np.zeros(n_psi)
         self.gradr2_fsa = np.zeros(n_psi)
@@ -331,23 +304,19 @@ class ESCAPE_state:
             segs = cs.allsegs[0]
             seg = self._select_core_contour(segs, R_axis, Z_axis)
             if seg is None:
-                # No closed contour around the axis at this psi level
-                # (e.g. exactly at / beyond the separatrix); filled from
-                # valid neighbours below.
+                # filled from valid neighbours below
                 self.gradr_fsa[i] = np.nan
                 self.gradr2_fsa[i] = np.nan
                 continue
             R_c, Z_c = seg[:, 0], seg[:, 1]
 
-            theta_c = np.arctan2(Z_c - Z_axis, R_c - R_axis) # theta at all points on contour
+            theta_c = np.arctan2(Z_c - Z_axis, R_c - R_axis)
             theta_c, R_c, Z_c = self._sort_dedup_close_theta(theta_c, R_c, Z_c)
 
-            # |grad(psi)| at each contour point from the equilibrium spline
-            dpsi_dR = psi_spl(Z_c, R_c, dx=0, dy=1, grid=False) # value at each point on the contour
-            dpsi_dZ = psi_spl(Z_c, R_c, dx=1, dy=0, grid=False) # value at each point on the contour
-            grad_psi_mag = np.sqrt(dpsi_dR**2 + dpsi_dZ**2) # value at each point on the contour
+            dpsi_dR = psi_spl(Z_c, R_c, dx=0, dy=1, grid=False)
+            dpsi_dZ = psi_spl(Z_c, R_c, dx=1, dy=0, grid=False)
+            grad_psi_mag = np.sqrt(dpsi_dR**2 + dpsi_dZ**2)
 
-            # |grad(r)| = |dr/dpsi| * |grad(psi)| at each contour point on each flux surface i
             gradr_c = np.abs(dr_dpsi[i]) * grad_psi_mag
 
             den = simpson(R_c**2, theta_c)
@@ -355,7 +324,7 @@ class ESCAPE_state:
             self.gradr2_fsa[i] = simpson(R_c**2 * gradr_c**2, theta_c) / den
         plt.close(fig)
 
-        # Fill NaN/zero entries (near-axis or separatrix edge cases) by extrapolating from the nearest valid neighbours.
+        # Fill NaN/zero entries (near the axis or separatrix) from valid neighbours
         for arr in (self.r_psi, self.r_miller, self.gradr_fsa, self.gradr2_fsa):
             valid = np.isfinite(arr) & (arr != 0)
             if valid.any() and not valid.all():
@@ -363,32 +332,26 @@ class ESCAPE_state:
                                   kind='linear', bounds_error=False,
                                   fill_value='extrapolate')(self.psi_N_pres)
 
-        # B_unit = (q/r) dpsi/dr with r the Miller minor radius and psi the poloidal
-        # flux per radian (R.E. Waltz and R.L. Miller 1999 Phys. Plasmas 6 4265;
-        # W. Guttenfelder et al 2021 Nucl. Fusion 61 056005 Sec. 3)
+        # B_unit (W. Guttenfelder et al 2021 Nucl. Fusion 61 056005 Sec. 3);
+        # qpsi shares the pres grid, [1:] drops the axis as psi_pres does
         psi_per_rad = self.psi_pres / (2 * np.pi) ** (1 if self.pol_norm else 0) # Wb/rad
-        q = np.abs(np.asarray(self.eq['qpsi'], dtype=float)[1:]) # qpsi shares the pres grid; [1:] drops the axis as psi_pres does
-        self.B_unit = np.abs(q / self.r_miller * np.gradient(psi_per_rad, self.r_miller)) # T, on psi_N_pres
+        q = np.abs(np.asarray(self.eq['qpsi'], dtype=float)[1:]) # [1:] drops the axis as psi_pres does
+        self.B_unit = np.abs(q / self.r_miller * np.gradient(psi_per_rad, self.r_miller)) # T
 
     def plasma_surface_area_and_volume(self):
-        """Compute the plasma surface area and enclosed volume at each flux surface.
+        """Compute the surface area and enclosed volume of each flux surface on psi_pres.
 
-        For each psi in np.linspace(psimag, psibry, len(self.pres)), extracts
-        the flux surface contour from the 2D psi grid, then computes the
-        toroidal surface area (Pappus' theorem) and volume (exact
-        piecewise-linear revolution integral) of the surface of revolution.
-
-        Parameters
-        ----------
-        self : object
-            instance of saarelma_connor class
+        The area is the surface of revolution of the closed contour (Pappus);
+        the volume is the exact revolution integral of pi R^2 dZ over its
+        piecewise-linear segments. Surfaces with no closed contour around the
+        axis are filled by linear extrapolation from valid neighbours.
 
         Sets
         ----
-        self.S_plasma : ndarray, shape (n_psi,)
-            Toroidal surface area (m^2) at each flux surface.
-        self.V_plasma : ndarray, shape (n_psi,)
-            Enclosed toroidal volume (m^3) at each flux surface.
+        S_plasma : ndarray
+            Flux-surface area (m^2).
+        V_plasma : ndarray
+            Enclosed volume (m^3).
         """
 
         n_psi = len(self.psi_pres)
@@ -396,17 +359,9 @@ class ESCAPE_state:
         self.S_plasma = np.zeros(n_psi)
         self.V_plasma = np.zeros(n_psi)
 
-        # Magnetic axis, used to pick the closed core contour (not an open
-        # SOL / divertor-leg segment) at each psi level.  On double-null
-        # (e.g. SPARC / ARC) equilibria a given psi level also produces open
-        # contours that can be *longer* than the closed core surface, so the
-        # previous "longest segment" heuristic silently returned garbage
-        # volumes / areas (non-monotonic V, sign-flipping dV/dpsi).  Reuse the
-        # same selector as fsa() / calc_gradr().
         R_axis = self.eq['raxis']
         Z_axis = self.eq['zaxis']
 
-        # Extract the flux surface contour from the 2D psi grid
         fig, ax = plt.subplots()
         for i in range(n_psi):
             ax.cla()
@@ -416,9 +371,7 @@ class ESCAPE_state:
             segs = cs.allsegs[0]
             seg = self._select_core_contour(segs, R_axis, Z_axis)
             if seg is None:
-                # No closed contour around the axis at this psi level
-                # (e.g. exactly at / beyond the separatrix); filled from
-                # valid neighbours below.
+                # filled from valid neighbours below
                 self.S_plasma[i] = np.nan
                 self.V_plasma[i] = np.nan
                 continue
@@ -426,7 +379,7 @@ class ESCAPE_state:
             R = seg[:, 0]
             Z = seg[:, 1]
 
-            # Close the contour so the integral spans a full 2*pi
+            # Close the contour
             if not (np.isclose(R[0], R[-1]) and np.isclose(Z[0], Z[-1])):
                 R = np.append(R, R[0])
                 Z = np.append(Z, Z[0])
@@ -436,20 +389,15 @@ class ESCAPE_state:
             R_i  = R[:-1]
             R_ip = R[1:]
 
-            # Toroidal volume:  V = (pi/3) |sum (Z_{i+1}-Z_i)(R_i^2 + R_i*R_{i+1} + R_{i+1}^2)|
-            # Exact integral of pi*R^2 dZ for piecewise-linear boundary segments
-            self.V_plasma[i] = (np.pi / 3.0) * abs(np.sum(dZ * (R_i**2 + R_i * R_ip + R_ip**2))) # m^3, volume enclosed by the plasma per poloidal flux
+            # V = (pi/3) |sum dZ (R_i^2 + R_i R_{i+1} + R_{i+1}^2)|
+            self.V_plasma[i] = (np.pi / 3.0) * abs(np.sum(dZ * (R_i**2 + R_i * R_ip + R_ip**2))) # m^3
 
-            # Poloidal cross-section area: Shoelace formula - general to any polygon (Pappus' theorem)
+            # S = 2 pi sum R_mid dl, general to any polygon (Pappus' theorem)
             dl = np.sqrt(dR**2 + dZ**2)
-            self.S_plasma[i] = 2.0 * np.pi * np.sum(0.5 * (R_i + R_ip) * dl) # m^2, total surface area of plasma
+            self.S_plasma[i] = 2.0 * np.pi * np.sum(0.5 * (R_i + R_ip) * dl) # m^2
 
         plt.close(fig)
 
-        # Fill NaN entries (surfaces where no closed core contour was found,
-        # typically right at / beyond the separatrix on diverted equilibria)
-        # by extrapolating from the nearest valid neighbours, mirroring
-        # calc_gradr().
         for arr in (self.S_plasma, self.V_plasma):
             valid = np.isfinite(arr)
             if valid.any() and not valid.all():
@@ -458,18 +406,22 @@ class ESCAPE_state:
                                   fill_value='extrapolate')(self.psi_N_pres)
 
     def calc_B(self,R_eval,Z_eval):
-        """Calculate magnetic field at some point in the plasma
-            Always use (rho,theta,var_zeta) coordinate convention as defined by https://crppwww.epfl.ch/~sauter/cocos/Sauter_COCOS_Tokamak_Coordinate_Conventions.pdf
+        """Magnetic field at given (R, Z) points from the equilibrium.
 
-           Note: sigma_Bb is not important for this model, we will always use sigma_Bp=1.
+        Uses the COCOS (R, phi, Z) convention with sigma_Bp = 1; the poloidal
+        field is divided by 2 pi when ``pol_norm`` is True.
+
         Parameters
         ----------
-        self : object
-            instance of saarelma_connor class
-        R_eval : float or array
-            radial location at which to evaluate the magnetic field
-        Z_eval : float or array
-            vertical location at which to evaluate the magnetic field
+        R_eval, Z_eval : float or array
+            Points at which to evaluate the field (m).
+
+        Returns
+        -------
+        B : ndarray
+            |B| (T).
+        [B_R, B_Z, B_phi] : list of ndarray
+            Field components (T).
         """
 
         F = self.eq['fpol']
@@ -485,20 +437,38 @@ class ESCAPE_state:
         Z_eval_arr = np.atleast_1d(Z_eval)
 
         psi = spl(Z_eval_arr, R_eval_arr, grid=False)
-        dpsi_dR = spl(Z_eval_arr, R_eval_arr, dx=0, dy=1, grid=False) # specifying dx, dy specifies the derivative order in the respective direction
+        dpsi_dR = spl(Z_eval_arr, R_eval_arr, dx=0, dy=1, grid=False)
         dpsi_dZ = spl(Z_eval_arr, R_eval_arr, dx=1, dy=0, grid=False)
         F_interp = interp1d(psi_F, F, kind='linear', bounds_error=False, fill_value="extrapolate")
-        B_R = (1 / ((2*np.pi)**e_Bp)) * dpsi_dZ / R_eval_arr # R component of the magnetic field
-        B_Z = (1 / ((2*np.pi)**e_Bp)) * -dpsi_dR / R_eval_arr # Z component of the magnetic field
-        B_phi = (F_interp(psi) / R_eval_arr) # T, toroidal magnetic field
+        B_R = (1 / ((2*np.pi)**e_Bp)) * dpsi_dZ / R_eval_arr
+        B_Z = (1 / ((2*np.pi)**e_Bp)) * -dpsi_dR / R_eval_arr
+        B_phi = (F_interp(psi) / R_eval_arr)
 
-        B = np.sqrt(B_R**2 + B_Z**2 + B_phi**2) # T, total magnetic field at each R_eval, Z_eval
+        B = np.sqrt(B_R**2 + B_Z**2 + B_phi**2) # T
         return B, [B_R, B_Z, B_phi]
 
     def set_equil_params(self,eq,mode='psin2D'):
+        """Store the equilibrium and derive geometry, flux grids and volumes.
+
+        Parameters
+        ----------
+        eq : dict
+            Equilibrium. For ``mode='psin2D'`` the read_eqdsk dictionary
+            (psirz, psimag, psibry, raxis, zaxis, ip in A, pres, grid sizes, ...);
+            for ``mode='direct'`` precomputed R_geo, r_minor, delta_upper,
+            delta_lower, delta_average, kappa, ip (MA), psimag, psibry, pres.
+        mode : {'psin2D', 'direct'}
+            How the geometry is obtained.
+
+        Sets
+        ----
+        eq, Rmajor, a (m), delta, kappa, Ip (MA), psi_pres, psi_N_pres (the
+        pres grid without the axis), and for 'psin2D' also Raxis, rgrid,
+        zgrid, psi_RZ, psi_RZ_N; then S_plasma and V_plasma.
+        """
         self.eq = eq
 
-        if mode=='psin2D': # user provides eq as a dictionary with 2D psin information to calculate needed quantities
+        if mode=='psin2D':
             bdry = self.find_boundary_points(eq=eq)
 
             rmax_top = bdry['top'][0]
@@ -510,30 +480,30 @@ class ESCAPE_state:
             z_outboard = bdry['outboard'][1]
             # zmax_inboard = bdry['inboard'][1]
 
-            # Geometric parameters
+            # Geometry
             self.Raxis = self.eq['raxis'] # m, location of magnetic axis relative to device rotational line of toroidal symmetry
             self.Rmajor = (rmax_outboard + rmax_inboard) / 2 # m
-            self.a = (rmax_outboard - rmax_inboard) / 2 # minor radius # m
+            self.a = (rmax_outboard - rmax_inboard) / 2 # m; minor radius
             delta_u = (self.Rmajor - rmax_top) / self.a
             delta_l = (self.Rmajor - rmax_bottom) / self.a
             self.delta = (delta_u + delta_l) / 2 # dimensionless, total triangularity
             self.kappa = (zmax_top - zmax_bottom) / (2*self.a) # dimensionless, elongation
 
-            # Plasma parameters (skip the magnetic axis to avoid degenerate zero-area/volume flux surface)
-            self.Ip = self.eq['ip'] / 1e6 # MA, Plasma current
+            # Flux grid (the magnetic axis is skipped: zero-area surface)
+            self.Ip = self.eq['ip'] / 1e6 # MA
             self.psi_pres = np.linspace(self.eq['psimag'], self.eq['psibry'], len(self.eq['pres']))[1:]
             self.psi_N_pres = (self.psi_pres - self.eq['psimag']) / (self.eq['psibry'] - self.eq['psimag'])
             # self.pres_gfile = self.eq['pres'][1:] # pressure is NOT an input to this model but using this for plotting - want to use pfile pressure instead
 
-            # Grids
-            self.rgrid = np.linspace(self.eq['rleft'],self.eq['rleft']+self.eq['rdim'],self.eq['nr']) # m, 1D R grid
-            self.zgrid = np.linspace(self.eq['zmid']-self.eq['zdim']/2,self.eq['zmid']+self.eq['zdim']/2,self.eq['nz']) # m, 1D Z grid
-            self.psi_RZ = self.eq['psirz'] # 2D poloidal flux array at each RZ grid point
-            self.psi_RZ_N = (self.psi_RZ - self.eq['psimag']) / (self.eq['psibry'] - self.eq['psimag']) # normalized poloidal flux at each RZ grid point
+            # R-Z grids
+            self.rgrid = np.linspace(self.eq['rleft'],self.eq['rleft']+self.eq['rdim'],self.eq['nr'])
+            self.zgrid = np.linspace(self.eq['zmid']-self.eq['zdim']/2,self.eq['zmid']+self.eq['zdim']/2,self.eq['nz'])
+            self.psi_RZ = self.eq['psirz']
+            self.psi_RZ_N = (self.psi_RZ - self.eq['psimag']) / (self.eq['psibry'] - self.eq['psimag'])
             # self.rsep_mid = (((rmax_outboard - self.Raxis)**2) + ((z_outboard - self.eq['zaxis'])**2))**5 # separatrix radius at midplane
 
-        elif mode=='direct': # user provides values already calculated from psin2D
-            # Geometric parameters
+        elif mode=='direct':
+            # Geometry
             self.Rmajor = self.eq['R_geo']
             self.a = self.eq['r_minor']
             delta_u = self.eq['delta_upper']
@@ -543,8 +513,8 @@ class ESCAPE_state:
                 raise ValueError("something is wrong with the triangularity input")
             self.kappa = self.eq['kappa']
 
-            # Plasma parameters (skip the magnetic axis to avoid degenerate zero-area/volume flux surface)
-            self.Ip = self.eq['ip'] # MA, Plasma current
+            # Flux grid (the magnetic axis is skipped)
+            self.Ip = self.eq['ip'] # MA
             self.psi_pres = np.linspace(self.eq['psimag'], self.eq['psibry'], len(self.eq['pres']))[1:]
             self.psi_N_pres = (self.psi_pres - self.eq['psimag']) / (self.eq['psibry'] - self.eq['psimag'])
             # self.pres_gfile = self.eq['pres'][1:] # pressure is NOT an input to this model - use pfile pressure instead
@@ -552,19 +522,24 @@ class ESCAPE_state:
         self.plasma_surface_area_and_volume()
 
     def set_kprof_params(self,kprof_params):
-        """
-        
-        Description
-        -----------
-        Sets the provided profile in kprof_params (could be density, temperature, or both).
-        Called once from __init__ and again whenever the profiles are updated (e.g. each
-        ESCAPE iteration). Profiles not in kprof_params keep their current values, except
-        that T_i follows T_e (T_rat_flag) and n_i follows n_e (quasineutral_flag) when
-        they are not given explicitly.
+        """Set the kinetic profiles given in ``kprof_params``.
 
-        Optional neutral profiles (3D SC solver): 'nFC'/'psin_nFC' and 'nCX'/'psin_nCX'
-        (m^-3 on psi_N). If absent they are left unchanged, or initialized empty on the
-        first call.
+        Called at construction and whenever the profiles change (e.g. each
+        ESCAPE iteration). Profiles not given keep their values, except that
+        T_i follows T_e (T_rat_flag) and n_i follows n_e (quasineutral_flag)
+        unless given explicitly. Neutral profiles start empty if never given.
+
+        Parameters
+        ----------
+        kprof_params : dict
+            Any of the pairs 'T_e'/'psin_Te' (keV), 'n_e'/'psin_ne' (m^-3),
+            'T_i'/'psin_Ti' (keV), 'n_i'/'psin_ni' (m^-3), 'nFC'/'psin_nFC'
+            and 'nCX'/'psin_nCX' (m^-3), each profile on its psi_N grid.
+
+        Sets
+        ----
+        T_e, psi_Te_eval, T_e_K (K), n_e, psi_ne_eval, T_i, psi_Ti_eval,
+        T_i_K, n_i, psi_ni_eval, nFC, psi_nFC_eval, nCX, psi_nCX_eval.
         """
 
         #-------- electron information (required) --------#
@@ -577,9 +552,7 @@ class ESCAPE_state:
             self.psi_ne_eval = kprof_params['psin_ne'] # psi_N values at which n_e is evaluated
 
 
-        #-------- ion information (not required) --------#
-
-        # ion temperatures
+        # Ion temperature
         if 'T_i' in kprof_params and 'psin_Ti' in kprof_params:
             self.T_i = kprof_params['T_i'] # keV
             self.psi_Ti_eval = kprof_params['psin_Ti']
@@ -591,7 +564,7 @@ class ESCAPE_state:
         elif not hasattr(self, 'T_i'):
             raise NotImplementedError("if T_i is not provided, must specify T_rat_flag")
 
-        # ion densities
+        # Ion density
         if 'n_i' in kprof_params and 'psin_ni' in kprof_params:
             self.n_i = kprof_params['n_i'] # m^(-3)
             self.psi_ni_eval = kprof_params['psin_ni']

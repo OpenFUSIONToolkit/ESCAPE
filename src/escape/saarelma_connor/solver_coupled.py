@@ -230,7 +230,6 @@ class CoupledSolverMixin:
     def solve_coupled(self,
                       x_res=40,
                       free_params=None,
-                      ne_inner_bc="neumann",
                       ne_grad_bc_loc="inner",
                       ne_inner=None,
                       dne_method="input profiles",
@@ -248,7 +247,7 @@ class CoupledSolverMixin:
                       bvp_tol=1e-6,
                       bvp_max_nodes=50000,
                       ivp_method="Radau",
-                      ivp_rtol=1e-8,
+                      ivp_rtol=1e-10,
                       ivp_atol=1e-10,
                       reuse_setup=True,
                       ne_floor=1e-8,
@@ -267,8 +266,6 @@ class CoupledSolverMixin:
             Number of grid points on [x_inner, 0].
         free_params : dict or None
             Passed to apply_free_params (needs ncx_x0_ratio too).
-        ne_inner_bc : str
-            Must be "neumann" (legacy argument).
         ne_grad_bc_loc : {"inner", "outer"}
             "inner" is a BVP (solve_bvp: ``bvp_tol``, ``bvp_max_nodes``);
             "outer" puts all conditions at the separatrix and integrates
@@ -308,7 +305,6 @@ class CoupledSolverMixin:
         v = self.verbose if verbose is None else bool(verbose)
         force_setup = not reuse_setup
 
-        bcig.reject_legacy_ne_inner_bc(ne_inner_bc)
         ne_grad_bc_loc = bcig.check_ne_bc_loc(ne_grad_bc_loc)
         self.ne_grad_bc_loc = ne_grad_bc_loc
         picard_gate_mode = str(picard_gate_mode).lower()
@@ -365,7 +361,7 @@ class CoupledSolverMixin:
                                              hat_x_dofs=hat_x)
         hat_D_KBM = self._hat_D_KBM.copy()
 
-        # "Saarelma2023" Neumann value fixed for the whole solve
+        # "Saarelma2023" Neumann value; refreshed each Picard iteration
         bcig.resolve_saarelma2023_neumann(self, nebcs, x_si, self.D_KBM_si)
         hat_dne_dx_bc = L * nebcs.dne_dx / n0
 
@@ -456,6 +452,11 @@ class CoupledSolverMixin:
             D_KBM_x = interp1d(hat_x, hat_D_KBM, kind='linear',
                                bounds_error=False, fill_value='extrapolate')
 
+            # Refresh a "Saarelma2023" Neumann value with this solve's D_KBM
+            bcig.resolve_saarelma2023_neumann(self, nebcs, x_si,
+                                              hat_D_KBM * self._D0_nd)
+            hat_dne_dx_bc = L * nebcs.dne_dx / n0
+
             # Warm start (used by solve_bvp only; the IVP needs no guess).
             Y_start = np.vstack([np.interp(hat_x, x_prev, Y_prev[k])
                                  for k in range(4)])
@@ -489,12 +490,16 @@ class CoupledSolverMixin:
                 "kbm_gate_on":      gate_now,
                 "dne_rel":          float(dn_rel),
                 "picard_relax":     float(relax),
+                "D_sol":            nebcs.D_sol,
+                "dne_dx_bc":        float(nebcs.dne_dx),
             })
             if v:
+                d_sol_str = ("" if nebcs.D_sol is None
+                             else f", D_SOL = {nebcs.D_sol:.4e}")
                 print(f"[nondim scipy] picard it {it:3d}: "
                       f"|dne|_rel = {dn_rel:.3e}, "
                       f"alpha_bar = {self.alpha_bar_ped:.4f}, "
-                      f"KBM {'ON' if gate_now else 'OFF'}")
+                      f"KBM {'ON' if gate_now else 'OFF'}{d_sol_str}")
             if dn_rel < float(picard_rtol) and gate_now == prev_gate:
                 picard_converged = True
                 break

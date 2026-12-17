@@ -151,7 +151,7 @@ class NeBCs:
                      else f"{self.D_sol:.3e} m^2/s")
             out += (f"{prefix}tau_par          = {self.tau_par:.3e} s\n"
                     f"{prefix}D_SOL = D_ped(0) = {D_sol}  "
-                    f"(initial guess; solve_uncoupled refreshes it per Picard it)\n")
+                    f"(initial guess; refreshed every Picard iteration)\n")
         return out + (
             f"{prefix}ne(x_inner)      = {self.ne_inner_guess:.3e} m^-3  "
             f"(initial guess only, {self.ne_inner_origin})"
@@ -455,9 +455,8 @@ def resolve_saarelma2023_neumann(state, bcs, x_D_KBM, D_KBM,
     """Set the "Saarelma2023" Neumann value, a no-op for other methods.
 
     Saarelma et al. 2023 Eq. (20): dn_e/dx(0) = -n_e(0) / sqrt(D_SOL tau_par),
-    with D_SOL = D_NEO(0) + D_KBM(0) + C_ETG(0) / n_e(0). solve_uncoupled
-    refreshes it every Picard iteration; solve_coupled computes it once from
-    the initial-guess D_KBM. Also sets ``state.dne_dx_outer`` and ``state.D_sol``.
+    with D_SOL = D_NEO(0) + D_KBM(0) + C_ETG(0) / n_e(0). Both solvers
+    refresh it every Picard iteration. Also sets ``state.dne_dx_outer`` and ``state.D_sol``.
 
     Parameters
     ----------
@@ -634,14 +633,12 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
     ne_init : array_like
         n_e guess (m^-3) on ``x_grid``.
     nFC_ic : {"solve", "state"}
-        "solve" integrates Saarelma et al. 2023 Eq. 14, |V_FC| d(f_FC n_FC)/dx =
-        n_e (S_i + S_CX) n_FC, in closed form from the separatrix; "state"
-        interpolates the previous solution ``state.nFC``, floored at
+        "solve" integrates the n_FC equation at fixed n_e from the
+        separatrix; "state" interpolates ``state.nFC``, floored at
         1e-15 nFC_x0.
     nCX_ic : {"solve", "scale nFC", "state"}
-        "solve" integrates Eq. 10, |V_CX| d(f_CX g n_CX)/dx =
-        n_e (S_i n_CX - S_CX n_FC / 2), with an integrating factor from
-        the separatrix; "scale nFC" uses nFC_init nCX_x0 / nFC_x0; "state"
+        "solve" integrates the n_CX equation at fixed n_e from the
+        separatrix; "scale nFC" uses nFC_init nCX_x0 / nFC_x0; "state"
         interpolates ``state.nCX``, floored at 1e-15 nCX_x0.
 
     Returns
@@ -687,17 +684,20 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
 
     # n_FC
     if nFC_ic == "solve":
-        # Saarelma et al. 2023 Eq. 14 at frozen n_e:
-        #   |V_FC| d/dx[f_FC n_FC] = n_e (S_i + S_CX) n_FC,
-        # homogeneous in u = f_FC n_FC, so the integrating factor from
-        # the separatrix gives n_FC in closed form.
+        # Frozen n_e: du/dx = n_e (S_i + S_CX) u / (|V_FC| f_FC g),
+        # u = f_FC g n_FC, integrated in closed form from the separatrix
         integrand_init = (
-            ne_desc * (Si_desc + Scx_desc) / (fFC_desc * abs(state.V_FC))
+            ne_desc * (Si_desc + Scx_desc)
+            / (abs(state.V_FC) * fFC_desc * g_desc)
         )
         cumint_desc = cumulative_trapezoid(integrand_init, x_desc, initial=0.0)
-        nFC_on_desc = state.nFC_x0 * np.exp(cumint_desc)
+        u_desc_0 = fFC_desc[0] * g_desc[0] * state.nFC_x0
+        nFC_on_desc = u_desc_0 * np.exp(cumint_desc) / (fFC_desc * g_desc)
     elif nFC_ic == "state":
-        # Previous solutions can undershoot slightly below 0 in the core
+        # Previous solutions can undershoot slightly below 0 in the core.
+        # The floor sits far above the true deep-core n_FC
+        # but is negligible in absolute terms, so it does not affect
+        # the solve; clipping at 0 would work equally well.
         nFC_on_desc = np.clip(_state_on_desc('nFC', 'psi_nFC_eval'),
                               1e-15 * state.nFC_x0, None)
     else:
@@ -714,36 +714,24 @@ def build_neutral_initial_guess(state, x_grid, ne_init,
 
     # n_CX
     if nCX_ic == "solve":
-        # Initial guess for nCX from the n_CX fluid governing equation
-        # (Saarelma et al. 2023 Eq. 10):
-        #
-        #   |V_CX| d/dx[ f_CX g n_CX ] = n_e (n_CX S_i - (S_CX/2) n_FC)
-        #
-        # Let u = f_CX g n_CX and tau = -x (inward distance, >= 0). Then
-        #   du/dtau = -P(tau) u + Q(tau)
-        # with
-        #   P = n_e S_i / (|V_CX| f_CX g)
-        #   Q = n_e S_CX n_FC / (2 |V_CX|)   <-- Note: f_CX is no longer here!
-        # Integrating factor nu(tau) = exp(int_0^tau P dtau') gives
-        #   u(tau) = (u(0) + int_0^tau nu Q dtau') / nu(tau)
-        # with u(0) = f_CX(0) * g(0) * nCX_x0.
-        # Finally, n_CX = u / (f_CX g).
+        # Frozen n_e, w = |V_CX| f_CX g n_CX, tau = -x:
+        #   dw/dtau = -P w + Q,  P = n_e S_i / (|V_CX| f_CX g),
+        #   Q = n_e S_CX n_FC / 2; solved with the integrating factor exp(int P)
         tau_desc = -x_desc                              # >= 0, ascending from 0
+        h_desc = Vcx_desc * fCX_desc * g_desc
 
-        P_desc = ne_desc * Si_desc / (Vcx_desc * fCX_desc * g_desc)
-        Q_desc = ne_desc * Scx_desc * nFC_on_desc / (2.0 * Vcx_desc)
+        P_desc = ne_desc * Si_desc / h_desc
+        Q_desc = 0.5 * ne_desc * Scx_desc * nFC_on_desc
 
-        int_P = cumulative_trapezoid(P_desc, tau_desc, initial=0.0)
-        nu_desc = np.exp(int_P)
+        nu_desc = np.exp(cumulative_trapezoid(P_desc, tau_desc, initial=0.0))
         nu_Q_int = cumulative_trapezoid(nu_desc * Q_desc, tau_desc, initial=0.0)
 
-        u_desc_0 = fCX_desc[0] * g_desc[0] * state.nCX_x0
-        u_desc = (u_desc_0 + nu_Q_int) / nu_desc
-
-        nCX_init = _scatter(u_desc / (fCX_desc * g_desc))
+        w_desc = (h_desc[0] * state.nCX_x0 + nu_Q_int) / nu_desc
+        nCX_init = _scatter(w_desc / h_desc)
     elif nCX_ic == "scale nFC":
         nCX_init = nFC_init * state.nCX_x0 / state.nFC_x0
     elif nCX_ic == "state":
+        # Same floor as n_FC "state"; negligible in absolute terms
         nCX_init = _scatter(np.clip(_state_on_desc('nCX', 'psi_nCX_eval'),
                                     1e-15 * state.nCX_x0, None))
     else:
@@ -943,23 +931,6 @@ def check_fixed_ne_bcs(state, fixed, model, ESCAPE_iter):
             f"ESCAPE iteration {ESCAPE_iter}: the Saarelma-Connor solve imposed "
             f"n_e boundary values that differ from the fixed ones: "
             f"{'; '.join(bad)}.")
-
-
-def reject_legacy_ne_inner_bc(ne_inner_bc):
-    """Raise ValueError unless ``ne_inner_bc`` is "neumann" (the removed
-    Dirichlet inner boundary is rejected); returns it lower-cased."""
-    val = str(ne_inner_bc).lower()
-    if val != "neumann":
-        raise ValueError(
-            f"ne_inner_bc={ne_inner_bc!r} is no longer supported.  The only "
-            f"two n_e boundary-condition pathways are ne_grad_bc_loc="
-            f"'inner' (Neumann dn_e/dx at x_inner + Dirichlet n_e at the "
-            f"separatrix) and 'outer' (Neumann dn_e/dx + Dirichlet n_e both "
-            f"at the separatrix).  A Dirichlet condition at the inner "
-            f"boundary is not one of them; drop ne_inner_bc and select the "
-            f"pathway with ne_grad_bc_loc."
-        )
-    return val
 
 
 def integrate_from_separatrix(fun, y0, x_grid, method="Radau",

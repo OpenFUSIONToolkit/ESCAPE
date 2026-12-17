@@ -864,7 +864,7 @@ class SaarelmaConnorBase:
         if model == 'coupled':
             nFC = np.asarray(self.nFC_sol, dtype=float)
             nCX = np.asarray(self.nCX_sol, dtype=float)
-            dne_dx = np.gradient(ne, x)
+            dne_dx = np.asarray(self.dne_dx_sol, dtype=float)
         else:
             nFC, nCX = self._post_solve_neutrals_sc()
             nFC = np.asarray(nFC, dtype=float)

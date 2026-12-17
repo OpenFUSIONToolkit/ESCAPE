@@ -148,8 +148,6 @@ def ESCAPE_solve(
         raise NotImplementedError("ESCAPE_solve: Z_i != 1 is not yet implemented; n_i is not yet fully supported through its profiles, only through Z_i=1.")
     if regime_flag not in ['PT H-mode']:
         raise NotImplementedError(f"ESCAPE_solve: regime_flag={regime_flag} is not yet implemented.")
-    if sc_params['model'] not in ['uncoupled']:
-        raise NotImplementedError(f"ESCAPE_solve: model={sc_params['model']} is not yet implemented (or ready for use).")
 
     state = ESCAPE(
         Z_eff = Z_eff,

@@ -7,6 +7,9 @@ tests/multi_equilibria/scan_results*/**/*.txt
 *.geqdsk
 *.npy
 
+# Local data directories
+examples/device_prediction/Yinsen_Maritime/
+
 # Example output directories
 examples/device_prediction/DIII-D/outputs/
 examples/device_prediction/DIII-D/scans/plot_densfp_compare.ipynb

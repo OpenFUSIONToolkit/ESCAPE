@@ -57,7 +57,8 @@ def ESCAPE_solve(
     sc_params : dict
         Saarelma-Connor settings: the ``init_saarelmaconnor`` keys (defaults in
         SC_PARAM_DEFAULTS), ``model`` (only 'uncoupled' is allowed), the n_e
-        boundary inputs read by bc_ig_helpers.resolve_fixed_ne_bcs, and any
+        boundary inputs read by bc_ig_helpers.resolve_fixed_ne_bcs (fixed
+        through the loop, except a 'Saarelma2023' gradient), and any
         keyword of the chosen solver. Modified in place.
     epednn_params : dict
         ``epednn_model`` ('EPED1', 'EPED_SPARC' or 'EPED_SCOPING') and
@@ -122,7 +123,12 @@ def ESCAPE_solve(
     -----
     All n_e boundary values (n_e(0), the Neumann dn_e/dx and the uncoupled
     dn_e/dx(x=-inf)) are fixed once before the loop by
-    bc_ig_helpers.resolve_fixed_ne_bcs and checked after each solve. The T_e
+    bc_ig_helpers.resolve_fixed_ne_bcs and checked after each solve. The
+    exception is sc_params['dne_method'] = 'Saarelma2023' (ne_grad_bc_loc =
+    'outer', needs tau_par): the separatrix gradient -n_e(0)/sqrt(D_SOL tau_par)
+    depends on the solved D_SOL, so each solve recomputes it from the fixed n_e(0)
+    and tau_par. Each iteration saves the value it used as 'dne_dx_bc' (and
+    'D_sol'). The T_e
     pedestal is T(psi) = T_sep + aT0 {tanh[2(1 - psi_mid)/Delta]
     - tanh[2(psi - psi_mid)/Delta]} on [1 - Delta, 1], with Delta the EPEDNN
     width and aT0 set so that p_ped = n_e,ped T_e,ped (1 + fd T_rat).
@@ -174,10 +180,20 @@ def ESCAPE_solve(
     C_msg = ("" if sc_model != 'uncoupled' else
              f"\n  dn_e/dx(x=-inf)       = {ne_bcs_fixed['dne_dx_neginf']:.4e} m^-4 "
              f"({C_where}{ne_bcs_fixed['dne_dx_neginf_source']})")
+    if ne_bcs_fixed['dne_method'] == 'Saarelma2023':
+        # Saarelma et al. 2023 Eq. (20): dn_e/dx(0) = -n_e(0) / sqrt(D_SOL tau_par)
+        # depends on D_SOL = D_ped(0) of the solved profiles, so the solver
+        # recomputes it in each solve (every Picard iteration); only n_e(0) and
+        # tau_par are held fixed.
+        sc_params['tau_par'] = ne_bcs_fixed['tau_par']
+        bc_line = (f"\n  dn_e/dx(psi_N = {ne_bcs_fixed['psi_N_bc']:.4f}) = -n_e(0)/sqrt(D_SOL tau_par), "
+                   f"tau_par = {ne_bcs_fixed['tau_par']:.4e} s (Saarelma2023; recomputed each solve)")
+    else:
+        bc_line = (f"\n  dn_e/dx(psi_N = {ne_bcs_fixed['psi_N_bc']:.4f}) = {ne_bcs_fixed['dne_dx_bc']:.4e} m^-4 "
+                   f"({ne_bcs_fixed['dne_dx_bc_source']})")
     print(f"Fixed n_e BCs (Neumann at {ne_bcs_fixed['loc']} boundary):"
           f"\n  n_e(psi_N = 1)        = {ne_bcs_fixed['ne_x0']:.4e} m^-3 ({ne_bcs_fixed['ne_x0_source']})"
-          f"\n  dn_e/dx(psi_N = {ne_bcs_fixed['psi_N_bc']:.4f}) = {ne_bcs_fixed['dne_dx_bc']:.4e} m^-4 "
-          f"({ne_bcs_fixed['dne_dx_bc_source']}){C_msg}")
+          f"{bc_line}{C_msg}")
 
     state.setup_epednn(model=epednn_params['epednn_model'], epednn_model=epednn_model)
     print("One-time EPEDNN setup was successful.")
@@ -208,7 +224,12 @@ def ESCAPE_solve(
     x_to_psi = interp1d(x_grid_full,psi_N_pres, kind='linear',bounds_error=False, fill_value='extrapolate')
 
     # First-iteration guess, read before the loop sets initial_guess to 'state'
-    initial_guess_0 = "tanh_linear" if sc_params.get('initial_guess') == "tanh_linear" else "tanh"
+    if sc_params.get('initial_guess') == "tanh_linear":
+        initial_guess_0 = "tanh_linear"
+    elif sc_params.get('initial_guess') == "state":
+        initial_guess_0 = "state"
+    else:
+        initial_guess_0 = "tanh"
 
     # ----------------------------- ESCAPE LOOP -----------------------------#
     for ESCAPE_iter in range(ESCAPE_iter_max):
@@ -360,6 +381,8 @@ def ESCAPE_solve(
         sol['model'] = res['model']
         sol['diagnostics'] = res['diagnostics']
         sol['ne_bcs_fixed'] = dict(ne_bcs_fixed)
+        sol['dne_dx_bc'] = state.ne_bcs.dne_dx # Neumann value this solve imposed (varies only for Saarelma2023)
+        sol['D_sol'] = state.ne_bcs.D_sol # D_SOL = D_ped(0) (m^2/s) behind it; None unless Saarelma2023
         if out_dir is not None:
             np.save(f'{out_dir_p}/ESCAPE_iter_{ESCAPE_iter}.npy', sol, allow_pickle=True)
         if on_iteration is not None:

@@ -26,9 +26,12 @@ Saarelma's integration constant C = dn_e/dx(x=-inf) of the uncoupled model
 is not a boundary condition and is resolved separately
 (resolve_integration_constant). ESCAPE_solve fixes all of these values once
 with resolve_fixed_ne_bcs and checks them after each solve with
-check_fixed_ne_bcs.
+check_fixed_ne_bcs. The exception is a "Saarelma2023" Neumann value: only its
+inputs n_e(0) and tau_par are fixed, and the solver recomputes the gradient
+from D_SOL in each solve.
 """
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -65,6 +68,9 @@ _SAARELMA_ORIGIN = "Saarelma 2023 Eq. (20)"
 
 # |tanh argument| of the tanh initial guesses at the endpoint nearer the centre
 _TANH_EDGE_ARG = 2.0
+
+# Relative n_e(0) mismatch of the "state" guess (with a user ne_x0) that triggers a warning
+_STATE_GUESS_RTOL = 1e-3
 
 
 @dataclass
@@ -510,7 +516,8 @@ def build_ne_initial_guess(state, x_grid, initial_guess, bcs,
 
     "linear", "tanh" and "tanh_linear" run from ``bcs.ne_inner_guess`` at
     x_inner to ``bcs.ne_outer`` at the separatrix; "state" interpolates the
-    current ``state.n_e``.
+    current ``state.n_e`` as given, and warns if a user-set ne_x0 differs from
+    its separatrix value by more than _STATE_GUESS_RTOL (relative).
 
     Parameters
     ----------
@@ -549,7 +556,22 @@ def build_ne_initial_guess(state, x_grid, initial_guess, bcs,
 
     if initial_guess == "state":
         psi_to_x = interp1d(state.psi_N_pres, state.x_init, kind='linear',bounds_error=False, fill_value='extrapolate')
-        return np.interp(x_grid, psi_to_x(state.psi_ne_eval), state.n_e)
+        x_state = psi_to_x(state.psi_ne_eval)
+        # The profile is used as given, so a user n_e(0) is not imposed on it
+        if getattr(state, "ne_x0_manual", False):
+            ne_guess_x0 = float(np.interp(0.0, x_state, state.n_e))
+            if abs(ne_guess_x0 - ne_outer_val) > _STATE_GUESS_RTOL * ne_outer_val:
+                warnings.warn(
+                    f"initial_guess='state' with a user-set ne_x0: the n_e guess "
+                    f"(state.n_e) has n_e(0) = {ne_guess_x0:.4e} m^-3 at the "
+                    f"separatrix, not consistent with the imposed n_e(0) = ne_x0 = "
+                    f"{ne_outer_val:.4e} m^-3. The solution still meets ne_x0, but "
+                    f"the first D_KBM / alpha_bar"
+                    + (" / D_SOL" if bcs.method == "Saarelma2023" else "")
+                    + " are computed from this guess. Use initial_guess='tanh' "
+                    "(built from ne_x0) or leave ne_x0 unset to avoid the mismatch.",
+                    stacklevel=2)
+        return np.interp(x_grid, x_state, state.n_e)
 
     if initial_guess == "tanh":
         center = (0.5 * (x_left + x_right) if tanh_center is None
@@ -757,7 +779,10 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
     """Resolve the n_e boundary values once, to be held fixed through the ESCAPE loop.
 
     n_e(0), the Neumann dn_e/dx and (uncoupled) dn_e/dx(x=-inf) are each the
-    user's value if given, else read off the input n_e profile. Sets
+    user's value if given, else read off the input n_e profile. With
+    dne_method='Saarelma2023' (ne_grad_bc_loc='outer' only) the Neumann value
+    is not fixed: it is left as None, and each solve sets it from D_SOL and
+    the fixed n_e(0) and tau_par (resolve_saarelma2023_neumann). Sets
     ``state.ne_x0`` and ``state.ne_x0_manual``.
 
     Parameters
@@ -766,8 +791,8 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
         Holds the input n_e profile and the equilibrium.
     sc_params : dict
         Reads ``ne_grad_bc_loc``, ``psi_N_inner_boundary`` (required),
-        ``dne_method`` ('input profiles' or 'user'), ``dne_dx_bc``,
-        ``dne_dx_neginf``; pops ``ne_x0`` (m^-3, default the profile at
+        ``dne_method`` ('input profiles', 'user' or 'Saarelma2023'),
+        ``dne_dx_bc``, ``tau_par`` (Saarelma2023 only), ``dne_dx_neginf``; pops ``ne_x0`` (m^-3, default the profile at
         psi_N = 1) and ``psi_N_dne_dx_neginf`` (default psi_N_inner_boundary).
     model : {'uncoupled', 'coupled'}
         Normalised model name; 'coupled' has no dn_e/dx(x=-inf).
@@ -777,12 +802,15 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
     dict
         'loc', 'dne_method', 'ne_x0', 'dne_dx_bc', 'psi_N_bc',
         'dne_dx_neginf', 'psi_N_dne_dx_neginf' and the '*_source' of each
-        value ('user' or 'input profiles').
+        value ('user' or 'input profiles'). For 'Saarelma2023', 'dne_method'
+        and 'dne_dx_bc_source' are 'Saarelma2023', 'dne_dx_bc' is None and
+        'tau_par' (s) is added.
 
     Raises
     ------
     ValueError
-        For 'Saarelma2023' or tau_par, conflicting or misplaced inputs, or a
+        For 'Saarelma2023' without ne_grad_bc_loc='outer' or a positive
+        tau_par, tau_par with another method, conflicting or misplaced inputs, or a
         location outside the input profile's psi_N range.
     """
     loc = check_ne_bc_loc(sc_params.get('ne_grad_bc_loc', 'inner'))
@@ -792,24 +820,25 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
     # Reject options that would let a value move, or that conflict
     method_given = sc_params.get('dne_method') is not None
     method = str(sc_params.get('dne_method') or 'input profiles').lower()
-    if method == 'saarelma2023':
-        raise ValueError(
-            "dne_method='Saarelma2023' derives dn_e/dx(0) from D_SOL, which "
-            "changes with the profiles, so it cannot be held fixed.  Give the "
-            "separatrix gradient as sc_params['dne_dx_bc'] instead, or leave it "
-            "out to take it from the given n_e profile.")
-    if method not in ('user', 'input profiles'):
-        check_dne_method(method, loc)
-    if method == 'user' and sc_params.get('dne_dx_bc') is None:
-        raise ValueError("dne_method='user' requires sc_params['dne_dx_bc'].")
-    if method_given and method != 'user' and sc_params.get('dne_dx_bc') is not None:
-        raise ValueError(
-            f"sc_params['dne_dx_bc'] is a user value, but dne_method={method!r} "
-            "takes it from the input profiles; set dne_method='user' (or leave "
-            "dne_method out) to use it.")
-    if sc_params.get('tau_par') is not None:
-        raise ValueError("tau_par is only used by dne_method='Saarelma2023', "
-                         "which cannot be held fixed (see above).")
+    saarelma = method == 'saarelma2023'
+    if saarelma:
+        # dn_e/dx(0) follows D_SOL in each solve; n_e(0) and tau_par stay fixed.
+        # Requires loc='outer', a positive tau_par and no dne_dx_bc.
+        check_dne_method('Saarelma2023', loc, dne_dx_bc=sc_params.get('dne_dx_bc'),
+                         tau_par=sc_params.get('tau_par'))
+    else:
+        if method not in ('user', 'input profiles'):
+            check_dne_method(method, loc)
+        if method == 'user' and sc_params.get('dne_dx_bc') is None:
+            raise ValueError("dne_method='user' requires sc_params['dne_dx_bc'].")
+        if method_given and method != 'user' and sc_params.get('dne_dx_bc') is not None:
+            raise ValueError(
+                f"sc_params['dne_dx_bc'] is a user value, but dne_method={method!r} "
+                "takes it from the input profiles; set dne_method='user' (or leave "
+                "dne_method out) to use it.")
+        if sc_params.get('tau_par') is not None:
+            raise ValueError("tau_par is only used by dne_method='Saarelma2023' "
+                             f"(got dne_method={method!r}).")
     if C_user is not None and psi_C_user is not None:
         raise ValueError(
             "give either sc_params['dne_dx_neginf'] (the value) or "
@@ -849,7 +878,12 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
 
     # The Neumann value at the chosen location
     psi_bc = 1.0 if loc == 'outer' else psi_in
-    if sc_params.get('dne_dx_bc') is not None:
+    tau_par = None
+    if saarelma:
+        # set by the solver from D_SOL (resolve_saarelma2023_neumann)
+        dne_dx_bc, bc_src = None, 'Saarelma2023'
+        tau_par = float(sc_params['tau_par'])
+    elif sc_params.get('dne_dx_bc') is not None:
         dne_dx_bc, bc_src = float(sc_params['dne_dx_bc']), 'user'
     else:
         dne_dx_bc, bc_src = _input_gradient_at(state, psi_bc), 'input profiles'
@@ -866,7 +900,7 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
         dne_dx_neginf = _input_gradient_at(state, psi_C, 'psi_N_dne_dx_neginf')
         C_src = 'input profiles'
 
-    return {
+    fixed = {
         'loc': loc,
         'dne_method': bc_src,
         'ne_x0': ne_x0, 'ne_x0_source': ne_x0_src,
@@ -874,21 +908,36 @@ def resolve_fixed_ne_bcs(state, sc_params, model):
         'dne_dx_neginf': dne_dx_neginf, 'psi_N_dne_dx_neginf': psi_C,
         'dne_dx_neginf_source': C_src,
     }
+    if saarelma:
+        fixed['tau_par'] = tau_par
+    return fixed
 
 
 def check_fixed_ne_bcs(state, fixed, model, ESCAPE_iter):
     """Raise RuntimeError if the last solve imposed n_e boundary values other
-    than ``fixed`` (from resolve_fixed_ne_bcs); ``ESCAPE_iter`` labels the error."""
+    than ``fixed`` (from resolve_fixed_ne_bcs); ``ESCAPE_iter`` labels the error.
+    For 'Saarelma2023' the gradient is not compared (it follows D_SOL); tau_par
+    is, and the gradient must be finite and negative."""
     imposed = {
         'ne_x0': float(state.ne_x0),
         'loc': state.ne_bcs.loc,
         'dne_method': state.ne_bcs.method,
-        'dne_dx_bc': float(state.ne_bcs.dne_dx),
     }
+    saarelma = fixed['dne_method'] == 'Saarelma2023'
+    if saarelma:
+        # dn_e/dx(0) is recomputed from D_SOL in each solve; tau_par is fixed
+        tau = state.ne_bcs.tau_par
+        imposed['tau_par'] = None if tau is None else float(tau)
+    else:
+        imposed['dne_dx_bc'] = float(state.ne_bcs.dne_dx)
     if model == 'uncoupled':
         imposed['dne_dx_neginf'] = float(state.dne_dx_neginf)
     bad = [f"{k} = {v!r} (fixed {fixed[k]!r})" for k, v in imposed.items()
            if v != fixed[k]]
+    if saarelma:
+        g = state.ne_bcs.dne_dx
+        if g is None or not (np.isfinite(g) and g < 0.0):
+            bad.append(f"Saarelma2023 dne_dx_bc = {g!r} (must be finite and negative)")
     if bad:
         raise RuntimeError(
             f"ESCAPE iteration {ESCAPE_iter}: the Saarelma-Connor solve imposed "

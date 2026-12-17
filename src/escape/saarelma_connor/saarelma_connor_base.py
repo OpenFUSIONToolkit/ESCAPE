@@ -101,35 +101,6 @@ class SaarelmaConnorBase:
         self.setup_solver_grids()
 
 
-    def calc_pressure_quantities_sc(self,n_e,x):
-        """Local KBM diffusivity on psi_N_pres from the local Connor-Hastie alpha.
-
-        Parameters
-        ----------
-        n_e : array
-            Electron density (m^-3) on ``x``.
-        x : array
-            Abscissa of ``n_e``; it is evaluated at the psi_N_pres values.
-
-        Sets
-        ----
-        _D_KBM : ndarray
-            C_KBM (alpha - alpha_crit) c_s rho_s^2 / a where alpha > alpha_crit,
-            else 0 (m^2/s).
-        """
-        n_e = interp1d(x, n_e, kind='linear', bounds_error=False, fill_value='extrapolate')(self.psi_N_pres)
-        _pres = n_e * self.T_e_pres * 1.60218e-19 # Pa
-        _alpha = (
-            -(2 * np.gradient(self.V_plasma, self.psi_pres) / ((2 * np.pi) ** 2))
-            * self.mu0
-            * np.gradient(_pres, self.psi_pres)
-            * np.sqrt(self.V_plasma / (2 * self.Rmajor * np.pi ** 2))
-        )
-        self._D_KBM = np.where(
-            _alpha > self.alpha_crit,
-            self.C_KBM*(_alpha-self.alpha_crit)*(self.c_s*self.rho_s**2)/self.a,
-            0)
-
     def update_free_params(self, alpha_crit=None, C_KBM=None, De_chie_etg=None, nFC_x0=None,
                            nFC_threshold=None, nCX_threshold=None,
                            psi_N_inner_boundary=None,

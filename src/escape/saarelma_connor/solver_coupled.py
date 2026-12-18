@@ -5,10 +5,11 @@
 import warnings
 
 import numpy as np
-from scipy.integrate import cumulative_trapezoid, solve_bvp
+from scipy.integrate import solve_bvp
 from scipy.interpolate import interp1d
 
 from escape.saarelma_connor import bc_ig_helpers as bcig
+from escape.helpers.impurity_dilution import dilution_factor
 
 
 # eV -> J
@@ -90,7 +91,7 @@ class CoupledSolverMixin:
         D_KBM = (alpha_bar - alpha_crit) C_KBM c_s rho_s^2 / a. 'average'
         averages alpha over the whole grid; 'steep_grad' over
         [psin* - (1 - psin*), 1], psin* the steepest pressure gradient in
-        0.85 <= psin <= 1.
+        0.85 <= psin <= 1. The ion pressure is diluted by ``self.impurity_dilution``.
 
         Parameters
         ----------
@@ -123,10 +124,11 @@ class CoupledSolverMixin:
         G_KBM = np.interp(x_si, self.x_init, G_KBM_grid) # m^2/s
         alpha_nodp = np.interp(x_si, self.x_init, self._alpha_nodp_xinit)
 
-        # alpha = alpha_nodp dp/dx; quasi-neutral, neutral pressure neglected
-        _pres = n_e_sorted * (T_e_eV + T_i_eV) * _EV2J
-        dpdx = np.gradient(_pres, x_si)
-        _alpha = alpha_nodp * dpdx
+        # Neutral pressure neglected
+        fd = dilution_factor(self.impurity_dilution, self.Z_eff, self.Z_i)
+        _pres = n_e_sorted * (T_e_eV + fd*T_i_eV) * _EV2J
+        dpdx = np.gradient(_pres, x_si) # Pa/m
+        _alpha = alpha_nodp * dpdx # dimensionless
 
         gate_mode = str(gate_mode).lower()
         if gate_mode not in ("average", "steep_grad"):

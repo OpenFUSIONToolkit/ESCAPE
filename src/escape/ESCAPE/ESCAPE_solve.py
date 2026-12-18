@@ -28,7 +28,7 @@ def ESCAPE_solve(
     tanh_center_psiN = None,
     psiN_pwg = None,
     ped_width_method = 'tanh+grad',
-    EPED_pw_only = True,
+    EPED_pw_only = False,
     equil_params = None,
     kprof_params = None,
     quasineutral_flag = True,

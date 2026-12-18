@@ -751,8 +751,7 @@ class UncoupledSolverMixin:
                     f"alpha_bar = {self.alpha_bar_ped:.4f}, "
                     f"KBM {'ON' if gate_now else 'OFF'}{d_sol_str}"
                 )
-            # if dn_rel < float(picard_rtol) and gate_now == prev_gate:
-            if dn_rel < float(picard_rtol):
+            if dn_rel < float(picard_rtol) and gate_now == prev_gate:
                 picard_converged = True
                 break
             prev_gate = gate_now
